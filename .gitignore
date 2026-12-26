@@ -1,0 +1,32 @@
+# Binarios compilados (raíz y dist/)
+takt.exe
+dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Contexto interno (no publicar en GitHub)
+docs/CONTEXT.md
+
+# Entorno, temporales y caché
+.env
+.env.*
+*.log
+tmp/
+.cache/
+addons/*.tmp
+
+# Editores / IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Windows / macOS
+.DS_Store
+Thumbs.db
+desktop.ini
