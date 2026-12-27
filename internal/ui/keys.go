@@ -24,6 +24,9 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 	if m.queueOpen {
 		return m.handleQueueKey(key)
 	}
+	if m.remoteOpen {
+		return m.handleRemoteKey(msg, key)
+	}
 	if m.searchActive {
 		return m.handleSearchKey(msg, key)
 	}
@@ -65,6 +68,18 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		return m.adjustVolume(volumeStep)
 	case "s":
 		return m.playerCmd(func(p audio.Player) error { return p.ToggleShuffle() })
+	case "l":
+		return m.toggleRepeatOneCmd()
+	case "y":
+		m.openRemoteSearch()
+	case "v":
+		m.openFavoritesView()
+	case "d":
+		return m.downloadSelectedRemoteCmd()
+	case "f":
+		m.toggleFavoriteSelected()
+	case "r":
+		return m.startLocalReload()
 	case "q":
 		m.openQueue()
 	case "o":
@@ -148,6 +163,10 @@ func (m *Model) handleQueueKey(key string) tea.Cmd {
 		return m.playQueueSelectionCmd()
 	case "s":
 		return m.playerCmd(func(p audio.Player) error { return p.ToggleShuffle() })
+	case "l":
+		return m.toggleRepeatOneCmd()
+	case "v":
+		m.openFavoritesView()
 	}
 	return nil
 }

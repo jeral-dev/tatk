@@ -17,8 +17,14 @@ func TestTransportButtonsStaySeparatedWhenWindowIsNotMaximized(t *testing.T) {
 		view := m.View().Content
 		lines := strings.Split(view, "\n")
 		l := computeLayout(size[0], size[1], m.focus)
-		if l.transportH != 7 {
-			t.Fatalf("size %v: transporte de %d filas, quiero 7", size, l.transportH)
+		if l.transportH != 6 {
+			t.Fatalf("size %v: transporte de %d filas, quiero 6", size, l.transportH)
+		}
+		allPlain := ansi.Strip(view)
+		for _, forbidden := range []string{"Espacio:play/pausa", "ctrl+c:salir"} {
+			if strings.Contains(allPlain, forbidden) {
+				t.Fatalf("size %v: el reproductor no debe mostrar la guía de botones (%q)", size, forbidden)
+			}
 		}
 		playRow := -1
 		for i := l.transportY; i < len(lines); i++ {

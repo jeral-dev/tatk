@@ -1,12 +1,14 @@
-# Binarios compilados (raíz y dist/)
+# Binarios compilados (raíz y dist/), salvo checksums del release
 takt.exe
-dist/
+dist/*
+!dist/checksums.txt
 *.exe
 *.dll
 *.so
 *.dylib
 *.test
 *.out
+coverage.*
 
 # Contexto interno (no publicar en GitHub)
 docs/CONTEXT.md
@@ -15,8 +17,13 @@ docs/CONTEXT.md
 .env
 .env.*
 *.log
+*.tmp
+*.bak
+*.orig
+*.rej
 tmp/
 .cache/
+.gocache/
 addons/*.tmp
 
 # Editores / IDEs

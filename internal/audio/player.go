@@ -8,6 +8,7 @@ import (
 	"github.com/gopxl/beep/v2"
 
 	"github.com/jeral-dev/takt/internal/library"
+	"github.com/jeral-dev/takt/internal/source"
 )
 
 const (
@@ -34,6 +35,7 @@ type Snapshot struct {
 	Duration   time.Duration
 	Volume     float64
 	Shuffle    bool
+	RepeatOne  bool
 	Queue      []library.Track
 	QueueIndex int
 	Bars       []float64
@@ -59,11 +61,35 @@ type Player interface {
 	Close() error
 }
 
+// StreamPlayer amplía Player con reproducción directa de streams remotos ya
+// resueltos por una fuente (por ejemplo YouTube Music). Se mantiene separado
+// de Player para no romper implementaciones existentes.
+type StreamPlayer interface {
+	Player
+	PlayStream(ctx context.Context, track library.Track, info source.StreamInfo) error
+}
+
+// RepeatOnePlayer amplía Player con el modo de repetición de una sola pista.
+// Se mantiene separado de Player para no romper implementaciones existentes.
+type RepeatOnePlayer interface {
+	Player
+	ToggleRepeatOne() error
+	SetRepeatOne(enabled bool) error
+}
+
 // Decoder es la costura de decodificación: mp3, vorbis y flac sobre beep/v2.
 type Decoder func(path string) (beep.StreamSeekCloser, beep.Format, error)
 
+// StreamDecoder abre y decodifica un StreamInfo remoto. Es inyectable para
+// pruebas y para futuros decodificadores.
+type StreamDecoder func(ctx context.Context, info source.StreamInfo) (beep.StreamSeekCloser, beep.Format, error)
+
 var (
-	ErrClosed     = errors.New("audio: reproductor cerrado")
-	ErrEmptyQueue = errors.New("audio: cola vacía")
-	ErrNoTrack    = errors.New("audio: no hay pista activa")
+	ErrClosed            = errors.New("audio: reproductor cerrado")
+	ErrEmptyQueue        = errors.New("audio: cola vacía")
+	ErrNoTrack           = errors.New("audio: no hay pista activa")
+	ErrStreamInvalid     = errors.New("audio: stream remoto inválido")
+	ErrStreamExpired     = errors.New("audio: stream remoto caducado")
+	ErrStreamUnavailable = errors.New("audio: stream remoto no disponible")
+	ErrStreamUnsupported = errors.New("audio: formato de stream remoto no soportado")
 )

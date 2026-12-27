@@ -44,7 +44,7 @@ func (m *Model) ensureArtwork() {
 		return
 	}
 	track, has := m.artworkTrack()
-	key := strconv.Itoa(cols) + "x" + strconv.Itoa(rows) + "|" + artworkSourceKey(has, track)
+	key := strconv.Itoa(cols) + "x" + strconv.Itoa(rows) + "|" + m.artworkSourceKey(has, track)
 	if key == m.artKey && len(m.artLines) == l.art.h {
 		return
 	}
@@ -80,7 +80,14 @@ func wrapArtFrame(inner []string, cols, rows int) []string {
 	return lines
 }
 
-func artworkSourceKey(has bool, t library.Track) string {
+func (m *Model) remoteArtworkPath(t library.Track) string {
+	if len(m.remoteArt) == 0 || t.ID == "" {
+		return ""
+	}
+	return m.remoteArt[t.ID]
+}
+
+func (m *Model) artworkSourceKey(has bool, t library.Track) string {
 	if !has {
 		return "none"
 	}
@@ -89,6 +96,9 @@ func artworkSourceKey(has bool, t library.Track) string {
 	}
 	if t.Artwork.Path != "" {
 		return "file|" + t.Artwork.Path
+	}
+	if p := m.remoteArtworkPath(t); p != "" {
+		return "remote|" + p
 	}
 	return "none|" + t.ID
 }
@@ -102,12 +112,17 @@ func (m *Model) renderArtwork(t library.Track, has bool, cols, rows int) []strin
 			return lines
 		}
 	}
-	candidates := make([]string, 0, 2)
+	candidates := make([]string, 0, 3)
 	if t.Artwork.Path != "" {
 		candidates = append(candidates, t.Artwork.Path)
 	}
-	if p := library.CoverPath(t.Path); p != "" && p != t.Artwork.Path {
+	if p := m.remoteArtworkPath(t); p != "" && p != t.Artwork.Path {
 		candidates = append(candidates, p)
+	}
+	if t.Path != "" {
+		if p := library.CoverPath(t.Path); p != "" && p != t.Artwork.Path {
+			candidates = append(candidates, p)
+		}
 	}
 	for _, p := range candidates {
 		if lines, err := m.renderer.RenderFile(p, cols, rows); err == nil && len(lines) > 0 {

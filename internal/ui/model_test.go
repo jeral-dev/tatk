@@ -85,6 +85,18 @@ func (f *fakePlayer) ToggleShuffle() error {
 	return nil
 }
 
+func (f *fakePlayer) ToggleRepeatOne() error {
+	f.calls = append(f.calls, "repeat")
+	f.snap.RepeatOne = !f.snap.RepeatOne
+	return nil
+}
+
+func (f *fakePlayer) SetRepeatOne(enabled bool) error {
+	f.calls = append(f.calls, "repeat")
+	f.snap.RepeatOne = enabled
+	return nil
+}
+
 func (f *fakePlayer) SetQueue(tracks []library.Track) error {
 	f.calls = append(f.calls, "queue")
 	f.snap.Queue = append([]library.Track(nil), tracks...)
@@ -153,7 +165,6 @@ func sampleTracks() []library.Track {
 			Artist:   "Los Prismas",
 			Album:    "Alpha",
 			Duration: 3*time.Minute + 45*time.Second,
-			Lyrics:   "Primera línea\nSegunda línea mucho más larga para probar el ajuste de palabras dentro del panel de letras.\n",
 		},
 		{
 			ID:       "alpha/02.mp3",
@@ -163,7 +174,6 @@ func sampleTracks() []library.Track {
 			Album:    "Alpha",
 			Duration: 4 * time.Minute,
 			Artwork:  library.Artwork{Path: "/music/alpha/cover.jpg"},
-			Lyrics:   "Coro del mediodía",
 		},
 		{
 			ID:       "beta/01.mp3",
@@ -262,6 +272,77 @@ func TestViewSmallTerminalsNoPanic(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestLyricsRemovedAndSongsUseFreedSpace(t *testing.T) {
+	tracks := sampleTracks()
+	player := &fakePlayer{}
+	player.snap = audio.Snapshot{
+		HasTrack: true,
+		Track:    tracks[1],
+		State:    audio.StatePlaying,
+		Duration: tracks[1].Duration,
+		Volume:   0.8,
+	}
+	m := newTestModel(Deps{Player: player, Renderer: &fakeRenderer{}, Config: config.Default()})
+	m.onLibraryLoaded(libraryLoadedMsg{tracks: tracks})
+
+	for _, size := range [][2]int{{76, 22}, {76, 40}, {90, 24}, {100, 24}, {120, 30}, {120, 40}} {
+		updateModel(t, m, tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+		view := ansi.Strip(m.View().Content)
+		if strings.Contains(view, "Lyrics") || strings.Contains(view, "sin letra") {
+			t.Fatalf("size %v: la vista aún muestra Lyrics", size)
+		}
+		l := computeLayout(size[0], size[1], m.focus)
+		if l.songs.empty() || l.art.empty() || l.albums.empty() {
+			t.Fatalf("size %v: faltan Albums, Songs o PORTADA: albums=%+v songs=%+v art=%+v", size, l.albums, l.songs, l.art)
+		}
+		top := 0
+		if !l.header.empty() {
+			top = l.header.y + l.header.h
+		}
+		if l.songs.y != top || l.songs.y+l.songs.h != l.transportY {
+			t.Fatalf("size %v: Songs no ocupa toda la altura: songs=%+v transportY=%d top=%d", size, l.songs, l.transportY, top)
+		}
+		if l.art.x != 0 {
+			t.Fatalf("size %v: PORTADA debe ir a la izquierda: art=%+v", size, l.art)
+		}
+		if l.art.x+l.art.w > l.albums.x || l.albums.x+l.albums.w > l.songs.x {
+			t.Fatalf("size %v: paneles solapados o desordenados: art=%+v albums=%+v songs=%+v", size, l.art, l.albums, l.songs)
+		}
+		if l.songs.w < minSongsWidth {
+			t.Fatalf("size %v: Songs demasiado estrecha (%d < %d)", size, l.songs.w, minSongsWidth)
+		}
+		if l.art.y < top || l.art.y+l.art.h > l.transportY || l.art.x+l.art.w > l.width {
+			t.Fatalf("size %v: PORTADA fuera de área: art=%+v", size, l.art)
+		}
+		if gap := l.albums.x - (l.art.x + l.art.w); gap != panelGap {
+			t.Fatalf("size %v: separación PORTADA/Albums = %d, quiero %d", size, gap, panelGap)
+		}
+		if gap := l.songs.x - (l.albums.x + l.albums.w); gap != panelGap {
+			t.Fatalf("size %v: separación Albums/Songs = %d, quiero %d", size, gap, panelGap)
+		}
+		if size == [2]int{120, 40} {
+			if l.art.h-2 < 20 {
+				t.Fatalf("size %v: PORTADA interior demasiado pequeña (%d filas)", size, l.art.h-2)
+			}
+			if l.art.h != l.albums.h || l.art.y != l.albums.y {
+				t.Fatalf("size %v: PORTADA no queda alineada a toda altura: art=%+v albums=%+v", size, l.art, l.albums)
+			}
+		}
+	}
+
+	updateModel(t, m, tea.WindowSizeMsg{Width: 75, Height: 20})
+	if view := ansi.Strip(m.View().Content); strings.Contains(view, "Lyrics") {
+		t.Fatal("terminal estrecha aún muestra Lyrics")
+	}
+	if l := computeLayout(75, 20, m.focus); !l.single || !l.art.empty() {
+		t.Fatalf("terminal estrecha: single=%v art=%+v", l.single, l.art)
+	}
+	updateModel(t, m, tea.WindowSizeMsg{Width: 47, Height: 11})
+	if l := computeLayout(47, 11, m.focus); l.mode != layoutMinimal {
+		t.Fatalf("terminal mínima: mode=%v", l.mode)
 	}
 }
 

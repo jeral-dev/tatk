@@ -27,7 +27,6 @@ func TestScanLibraryStructureMetadataAndArtwork(t *testing.T) {
 		"TPE1": textPayload("Michael Jackson"),
 		"TALB": textPayload("Thriller"),
 		"TRCK": textPayload("2"),
-		"USLT": usltPayload("eng", "La la la"),
 		"APIC": apicPayload("image/jpeg", embeddedPic),
 	}))
 	writeFile(t, filepath.Join(thriller, "cover.jpg"), []byte("cover-jpg"))
@@ -87,9 +86,6 @@ func TestScanLibraryStructureMetadataAndArtwork(t *testing.T) {
 	if beat.TrackNumber != 2 {
 		t.Errorf("track number = %d, quiero 2", beat.TrackNumber)
 	}
-	if beat.Lyrics != "La la la" {
-		t.Errorf("letras = %q, quiero %q", beat.Lyrics, "La la la")
-	}
 	if !bytes.Equal(beat.Artwork.Data, embeddedPic) {
 		t.Errorf("portada embebida no coincide: %x", beat.Artwork.Data)
 	}
@@ -145,7 +141,6 @@ func TestScanFLACMetadataDurationAndFormat(t *testing.T) {
 			"TITLE":       "Pista sin pérdida",
 			"ARTIST":      "Artista FLAC",
 			"TRACKNUMBER": "4",
-			"LYRICS":      "Verso uno",
 		},
 		"image/png", embeddedPic,
 	))
@@ -169,9 +164,6 @@ func TestScanFLACMetadataDurationAndFormat(t *testing.T) {
 	}
 	if tr.TrackNumber != 4 {
 		t.Errorf("track number = %d, quiero 4", tr.TrackNumber)
-	}
-	if tr.Lyrics != "Verso uno" {
-		t.Errorf("letras = %q, quiero %q", tr.Lyrics, "Verso uno")
 	}
 	if tr.Duration != 123*time.Second+500*time.Millisecond {
 		t.Errorf("duración = %v, quiero 123.5s", tr.Duration)
@@ -227,6 +219,73 @@ func TestScanMissingRoot(t *testing.T) {
 	}
 }
 
+func TestScannerExtraRootsIncludesDownloadsAndAvoidsDuplicates(t *testing.T) {
+	music := t.TempDir()
+	takt := filepath.Join(music, "Takt")
+	downloads := filepath.Join(music, "Downloads")
+	writeFile(t, filepath.Join(takt, "Disco", "01.mp3"), []byte("x"))
+	writeFile(t, filepath.Join(downloads, "suelta.mp3"), []byte("x"))
+	writeFile(t, filepath.Join(downloads, "Recopilacion", "02.mp3"), []byte("x"))
+
+	tracks, err := NewScannerWithExtraRoots(takt, downloads, filepath.Join(music, "no-existe")).Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	if len(tracks) != 3 {
+		t.Fatalf("Scan() devolvió %d pistas, quiero 3: %+v", len(tracks), tracks)
+	}
+	byPath := make(map[string]Track, len(tracks))
+	for _, tr := range tracks {
+		byPath[tr.Path] = tr
+	}
+	if tr := byPath[filepath.Join(takt, "Disco", "01.mp3")]; tr.Album != "Disco" {
+		t.Fatalf("álbum de la biblioteca = %q", tr.Album)
+	}
+	suelta := byPath[filepath.Join(downloads, "suelta.mp3")]
+	if suelta.Album != AlbumUnknown || suelta.ID != "suelta.mp3" {
+		t.Fatalf("pista suelta de Downloads = %+v", suelta)
+	}
+	if tr := byPath[filepath.Join(downloads, "Recopilacion", "02.mp3")]; tr.Album != "Recopilacion" {
+		t.Fatalf("álbum de subcarpeta de Downloads = %q", tr.Album)
+	}
+
+	// Si la raíz principal ya contiene Downloads, la raíz extra se ignora.
+	tracks, err = NewScannerWithExtraRoots(music, downloads).Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan() con raíz solapada error = %v", err)
+	}
+	if len(tracks) != 3 {
+		t.Fatalf("raíz solapada duplicó pistas: %d", len(tracks))
+	}
+
+	// Misma raíz como principal y extra: sin duplicados.
+	tracks, err = NewScannerWithExtraRoots(downloads, downloads).Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan() con raíz repetida error = %v", err)
+	}
+	if len(tracks) != 2 {
+		t.Fatalf("raíz repetida devolvió %d pistas, quiero 2", len(tracks))
+	}
+
+	// IDs repetidos entre raíces distintas se desambiguan con la carpeta.
+	other := filepath.Join(music, "Otra")
+	writeFile(t, filepath.Join(other, "suelta.mp3"), []byte("x"))
+	tracks, err = NewScannerWithExtraRoots(other, downloads).Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan() con colisión error = %v", err)
+	}
+	ids := map[string]bool{}
+	for _, tr := range tracks {
+		if ids[tr.ID] {
+			t.Fatalf("ID duplicado %q en %+v", tr.ID, tracks)
+		}
+		ids[tr.ID] = true
+	}
+	if len(tracks) != 3 || !ids["suelta.mp3"] || !ids["Downloads/suelta.mp3"] {
+		t.Fatalf("IDs tras colisión = %v (%+v)", ids, tracks)
+	}
+}
+
 func writeFile(t *testing.T, path string, data []byte) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -259,13 +318,6 @@ func frame(id string, payload []byte) []byte {
 
 func textPayload(s string) []byte {
 	return append([]byte{0x00}, []byte(s)...)
-}
-
-func usltPayload(lang, lyrics string) []byte {
-	out := []byte{0x00}
-	out = append(out, []byte(lang)...)
-	out = append(out, 0x00)
-	return append(out, []byte(lyrics)...)
 }
 
 func apicPayload(mime string, data []byte) []byte {

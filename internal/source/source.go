@@ -35,7 +35,6 @@ type Capabilities struct {
 	Streaming    bool
 	Playlists    bool
 	Artwork      bool
-	Lyrics       bool
 	OfflineCache bool
 }
 
@@ -82,6 +81,10 @@ type StreamInfo struct {
 	BitrateKbps int
 	ExpiresAt   time.Time
 	Headers     map[string]string
+	// FallbackURL y Extractor permiten al reproductor recuperar el audio
+	// mediante una tubería extractor -> ffmpeg si la URL directa responde 403.
+	FallbackURL string
+	Extractor   string
 }
 
 // Source es el contrato mínimo de cualquier proveedor de música.

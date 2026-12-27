@@ -69,7 +69,7 @@ func TestSettingsModalRendersAndDegradesOnSmallTerminals(t *testing.T) {
 	}
 	content := m.View().Content
 	plain := ansi.Strip(content)
-	for _, want := range []string{"Ajustes", "Tema", "default", "Volumen por defecto", "Biblioteca", "Recargar addons/", "Guardar y aplicar", "Cerrar"} {
+	for _, want := range []string{"Ajustes", "Tema", "default", "Volumen por defecto", "Biblioteca", "Recargar addons/", "Guardar y aplicar", "Cerrar", "Espacio:play/pausa", "Tab:panel", "ratón:clic/doble clic/rueda", "ctrl+c:salir", "Ajustes: ↑/↓ mover"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("Ajustes sin %q:\n%s", want, plain)
 		}
@@ -148,7 +148,7 @@ func TestSettingsThemeCycleSaveRevertAndReload(t *testing.T) {
 	if m.settingsVolume < 0.74 || m.settingsVolume > 0.76 {
 		t.Fatalf("volumen borrador = %v, quiero 0.75", m.settingsVolume)
 	}
-	for i := 0; i < 3; i++ {
+	for steps := 0; steps < int(settingsCount) && m.settingsCursor != int(settingsSave); steps++ {
 		updateModel(t, m, keySpecial(tea.KeyDown))
 	}
 	if m.settingsCursor != int(settingsSave) {
@@ -203,7 +203,7 @@ func TestSettingsThemeCycleSaveRevertAndReload(t *testing.T) {
 	}
 	writeAddonFile(t, addons, "sunset.json", sunsetThemeJSON)
 	updateModel(t, m, keyRune('o'))
-	for i := 0; i < 3; i++ {
+	for steps := 0; steps < int(settingsCount) && m.settingsCursor != int(settingsReload); steps++ {
 		updateModel(t, m, keyRune('j'))
 	}
 	if m.settingsCursor != int(settingsReload) {
@@ -324,7 +324,7 @@ func TestSettingsMouseButtonRowsAndVolumeZones(t *testing.T) {
 		t.Fatal("clic en Cerrar debe cerrar Ajustes")
 	}
 
-	// El botón también existe en el transporte compacto (5 filas).
+	// El botón también existe en el transporte compacto (4 filas).
 	updateModel(t, m, tea.WindowSizeMsg{Width: 80, Height: 20})
 	_ = m.View()
 	clickHit(t, m, hitOf(t, m, hitSettingsButton, 0))
@@ -460,8 +460,9 @@ func TestSettingsLibraryChangeValidatesPersistsAndRescans(t *testing.T) {
 		t.Fatalf("la biblioteca no debe aplicarse antes de guardar: scanned=%v actual=%q", scanned, m.libraryDir)
 	}
 
-	updateModel(t, m, keyRune('j'))
-	updateModel(t, m, keyRune('j'))
+	for steps := 0; steps < int(settingsCount) && m.settingsCursor != int(settingsSave); steps++ {
+		updateModel(t, m, keyRune('j'))
+	}
 	if m.settingsCursor != int(settingsSave) {
 		t.Fatalf("cursor = %d, quiero Guardar", m.settingsCursor)
 	}

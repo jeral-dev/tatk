@@ -189,8 +189,81 @@ func renderImage(img image.Image, cols, rows int) []string {
 	if img == nil || img.Bounds().Empty() {
 		return Placeholder(cols, rows)
 	}
+	// Recorta barras negras obvias (habituales en miniaturas de YouTube)
+	// antes de escalar al grid exacto de celdas: cols x (rows*2) píxeles.
+	img = cropBlackBars(img)
 	pixels := resizeRGBA(img, cols, rows*2)
 	return encodeHalfBlocks(pixels, cols, rows)
+}
+
+const blackBarChannelThreshold = 24
+
+// cropBlackBars elimina filas completamente negras (o casi negras) en los
+// bordes superior e inferior, siempre que quede contenido visible. Los píxeles
+// transparentes no se consideran barra negra para no recortar PNG con alfa.
+func cropBlackBars(img image.Image) image.Image {
+	if img == nil {
+		return img
+	}
+	bounds := img.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return img
+	}
+	top := 0
+	for top < h && isBlackBarRow(img, bounds.Min.X, bounds.Min.Y+top, w) {
+		top++
+	}
+	if top >= h {
+		return img
+	}
+	bottom := 0
+	for bottom < h-top && isBlackBarRow(img, bounds.Min.X, bounds.Min.Y+h-1-bottom, w) {
+		bottom++
+	}
+	if top == 0 && bottom == 0 {
+		return img
+	}
+	rect := image.Rect(bounds.Min.X, bounds.Min.Y+top, bounds.Max.X, bounds.Max.Y-bottom)
+	if rect.Dy() <= 0 {
+		return img
+	}
+	return croppedImage{img: img, rect: rect}
+}
+
+type croppedImage struct {
+	img  image.Image
+	rect image.Rectangle
+}
+
+func (c croppedImage) ColorModel() color.Model { return c.img.ColorModel() }
+func (c croppedImage) Bounds() image.Rectangle { return c.rect }
+func (c croppedImage) At(x, y int) color.Color { return c.img.At(x, y) }
+
+func isBlackBarRow(img image.Image, x0, y, width int) bool {
+	if width <= 0 {
+		return false
+	}
+	dark := 0
+	for x := 0; x < width; x++ {
+		r, g, b, a := img.At(x0+x, y).RGBA()
+		if a < 0x8000 {
+			continue
+		}
+		if uint8(r>>8) <= blackBarChannelThreshold &&
+			uint8(g>>8) <= blackBarChannelThreshold &&
+			uint8(b>>8) <= blackBarChannelThreshold {
+			dark++
+		}
+	}
+	if dark >= width {
+		return true
+	}
+	allowed := width / 50
+	if allowed < 1 {
+		allowed = 1
+	}
+	return width > 2 && dark >= width-allowed
 }
 
 func encodeHalfBlocks(pixels []color.RGBA, cols, rows int) []string {
@@ -226,8 +299,10 @@ func writeTrueColor(b *strings.Builder, layer int, c color.RGBA) {
 	b.WriteByte('m')
 }
 
-// resizeRGBA redimensiona con interpolación bilineal propia (sin CGO).
-// Las imágenes con alfa se componen sobre negro porque RGBA() es premultiplicado.
+// resizeRGBA redimensiona al tamaño exacto usando interpolación bilineal
+// propia (sin CGO). Al reducir, toma varias muestras bilineales dentro de la
+// huella del píxel destino para evitar aliasing agresivo. Las imágenes con
+// alfa se componen sobre negro porque RGBA() es premultiplicado.
 func resizeRGBA(img image.Image, width, height int) []color.RGBA {
 	if width <= 0 || height <= 0 || img == nil {
 		return nil
@@ -243,31 +318,81 @@ func resizeRGBA(img image.Image, width, height int) []color.RGBA {
 		i0, i1 int
 		frac   float64
 	}
-	xs := make([]axisSample, width)
+	sxCount := resizeSampleCount(width, sw)
+	syCount := resizeSampleCount(height, sh)
+	xs := make([][]axisSample, width)
 	for x := 0; x < width; x++ {
-		i0, i1, f := destCoord(x, width, sw)
-		xs[x] = axisSample{i0, i1, f}
+		taps := make([]axisSample, sxCount)
+		for s := 0; s < sxCount; s++ {
+			i0, i1, f := destCoordSub(x, s, sxCount, width, sw)
+			taps[s] = axisSample{i0: i0, i1: i1, frac: f}
+		}
+		xs[x] = taps
+	}
+	ys := make([][]axisSample, height)
+	for y := 0; y < height; y++ {
+		taps := make([]axisSample, syCount)
+		for s := 0; s < syCount; s++ {
+			i0, i1, f := destCoordSub(y, s, syCount, height, sh)
+			taps[s] = axisSample{i0: i0, i1: i1, frac: f}
+		}
+		ys[y] = taps
 	}
 
 	for y := 0; y < height; y++ {
-		y0, y1, fy := destCoord(y, height, sh)
 		for x := 0; x < width; x++ {
-			x0, x1, fx := xs[x].i0, xs[x].i1, xs[x].frac
-			c00 := rgbaAt(img, bounds.Min.X+x0, bounds.Min.Y+y0)
-			c10 := rgbaAt(img, bounds.Min.X+x1, bounds.Min.Y+y0)
-			c01 := rgbaAt(img, bounds.Min.X+x0, bounds.Min.Y+y1)
-			c11 := rgbaAt(img, bounds.Min.X+x1, bounds.Min.Y+y1)
-			out[y*width+x] = bilinearRGBA(c00, c10, c01, c11, fx, fy)
+			var ar, ag, ab float64
+			for _, yt := range ys[y] {
+				for _, xt := range xs[x] {
+					c00 := rgbaAt(img, bounds.Min.X+xt.i0, bounds.Min.Y+yt.i0)
+					c10 := rgbaAt(img, bounds.Min.X+xt.i1, bounds.Min.Y+yt.i0)
+					c01 := rgbaAt(img, bounds.Min.X+xt.i0, bounds.Min.Y+yt.i1)
+					c11 := rgbaAt(img, bounds.Min.X+xt.i1, bounds.Min.Y+yt.i1)
+					c := bilinearRGBA(c00, c10, c01, c11, xt.frac, yt.frac)
+					ar += float64(c.R)
+					ag += float64(c.G)
+					ab += float64(c.B)
+				}
+			}
+			n := float64(len(xs[x]) * len(ys[y]))
+			out[y*width+x] = color.RGBA{
+				R: clampByte(ar / n),
+				G: clampByte(ag / n),
+				B: clampByte(ab / n),
+				A: 255,
+			}
 		}
 	}
 	return out
 }
 
+func resizeSampleCount(dstLen, srcLen int) int {
+	if dstLen <= 0 || srcLen <= dstLen {
+		return 1
+	}
+	ratio := float64(srcLen) / float64(dstLen)
+	switch {
+	case ratio > 4:
+		return 4
+	case ratio > 2:
+		return 3
+	case ratio > 1.2:
+		return 2
+	default:
+		return 1
+	}
+}
+
 func destCoord(dstIndex, dstLen, srcLen int) (i0, i1 int, frac float64) {
-	if srcLen <= 1 || dstLen <= 0 {
+	return destCoordSub(dstIndex, 0, 1, dstLen, srcLen)
+}
+
+func destCoordSub(dstIndex, sub, samples, dstLen, srcLen int) (i0, i1 int, frac float64) {
+	if srcLen <= 1 || dstLen <= 0 || samples <= 0 {
 		return 0, 0, 0
 	}
-	pos := (float64(dstIndex)+0.5)*float64(srcLen)/float64(dstLen) - 0.5
+	u := (float64(dstIndex) + (float64(sub)+0.5)/float64(samples)) / float64(dstLen)
+	pos := u*float64(srcLen) - 0.5
 	if pos < 0 {
 		pos = 0
 	}

@@ -2,6 +2,7 @@ package audio
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -18,6 +19,7 @@ import (
 	"github.com/gopxl/beep/v2/vorbis"
 
 	"github.com/jeral-dev/takt/internal/library"
+	"github.com/jeral-dev/takt/internal/source"
 )
 
 const errorBuffer = 32
@@ -26,6 +28,9 @@ type commandKind uint8
 
 const (
 	cmdPlay commandKind = iota
+	cmdPlayStream
+	cmdPlayStreamQueue
+	cmdPrepareRemoteChange
 	cmdPause
 	cmdResume
 	cmdToggle
@@ -34,6 +39,8 @@ const (
 	cmdSeek
 	cmdSetVolume
 	cmdToggleShuffle
+	cmdToggleRepeatOne
+	cmdSetRepeatOne
 	cmdSetQueue
 	cmdStop
 	cmdEnded
@@ -42,15 +49,20 @@ const (
 )
 
 type command struct {
-	kind   commandKind
-	ctx    context.Context
-	track  library.Track
-	tracks []library.Track
-	delta  time.Duration
-	volume float64
-	gen    uint64
-	err    error
-	reply  chan error
+	kind       commandKind
+	ctx        context.Context
+	track      library.Track
+	tracks     []library.Track
+	index      int
+	delta      time.Duration
+	volume     float64
+	enabled    bool
+	gen        uint64
+	err        error
+	streamInfo source.StreamInfo
+	decoded    beep.StreamSeekCloser
+	format     beep.Format
+	reply      chan error
 }
 
 // Engine implementa Player: todos los comandos se procesan en una goroutine
@@ -63,11 +75,18 @@ type Engine struct {
 	closing   atomic.Bool
 	closeErr  error
 
-	sink    audioSink
-	decoder Decoder
-	outRate beep.SampleRate
-	bars    int
-	meter   *rmsMeter
+	sink          audioSink
+	decoder       Decoder
+	streamDecoder StreamDecoder
+	outRate       beep.SampleRate
+	bars          int
+	meter         *rmsMeter
+
+	// decodeMu serializa las aperturas remotas: una nueva petición cancela y
+	// espera a la anterior (incluido su ffmpeg) antes de empezar la suya.
+	decodeMu     sync.Mutex
+	decodeCancel context.CancelFunc
+	decodeDone   chan struct{}
 
 	mu           sync.RWMutex
 	queue        []library.Track
@@ -77,13 +96,19 @@ type Engine struct {
 	state        State
 	volume       float64
 	shuffle      bool
+	repeatOne    bool
 	shuffleOrder []int
 	stream       *trackStream
+	streams      map[string]source.StreamInfo
 	gen          uint64
 	duration     time.Duration
 }
 
-var _ Player = (*Engine)(nil)
+var (
+	_ Player          = (*Engine)(nil)
+	_ StreamPlayer    = (*Engine)(nil)
+	_ RepeatOnePlayer = (*Engine)(nil)
+)
 
 // NewPlayer crea el reproductor real sobre beep/v2 + speaker.
 func NewPlayer() *Engine {
@@ -98,16 +123,18 @@ func newEngine(sink audioSink, decoder Decoder, outRate beep.SampleRate, bars in
 		outRate = outputSampleRate
 	}
 	e := &Engine{
-		cmdCh:      make(chan command, 64),
-		errCh:      make(chan error, errorBuffer),
-		doneCh:     make(chan struct{}),
-		sink:       sink,
-		decoder:    decoder,
-		outRate:    outRate,
-		bars:       bars,
-		meter:      newRMSMeter(bars, float64(outRate)),
-		queueIndex: -1,
-		volume:     0.8,
+		cmdCh:         make(chan command, 64),
+		errCh:         make(chan error, errorBuffer),
+		doneCh:        make(chan struct{}),
+		sink:          sink,
+		decoder:       decoder,
+		streamDecoder: decodeHTTPStream,
+		outRate:       outRate,
+		bars:          bars,
+		meter:         newRMSMeter(bars, float64(outRate)),
+		streams:       make(map[string]source.StreamInfo),
+		queueIndex:    -1,
+		volume:        0.8,
 	}
 	go e.loop()
 	return e
@@ -212,18 +239,194 @@ func (e *Engine) emitError(err error) {
 
 // --- Comandos públicos (todos pasan por el canal) ---
 
+// cancelPendingDecode cancela la petición remota en curso y espera a que su
+// decodificador (y cualquier ffmpeg) termine antes de continuar.
+func (e *Engine) cancelPendingDecode() {
+	e.decodeMu.Lock()
+	cancel := e.decodeCancel
+	done := e.decodeDone
+	e.decodeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+// beginDecode espera a que no haya otra apertura remota activa y registra un
+// contexto cancelable propio para que la siguiente petición pueda cortarla.
+func (e *Engine) beginDecode(parent context.Context) (context.Context, func()) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	e.decodeMu.Lock()
+	for e.decodeDone != nil {
+		cancel := e.decodeCancel
+		done := e.decodeDone
+		e.decodeMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		<-done
+		e.decodeMu.Lock()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	e.decodeCancel = cancel
+	e.decodeDone = done
+	e.decodeMu.Unlock()
+
+	var once sync.Once
+	finish := func() {
+		once.Do(func() {
+			e.decodeMu.Lock()
+			if e.decodeDone == done {
+				e.decodeCancel = nil
+				e.decodeDone = nil
+			}
+			e.decodeMu.Unlock()
+			close(done)
+		})
+	}
+	return ctx, finish
+}
+
+func streamCancelError(ctx context.Context, label string) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("%w: tiempo de espera agotado al abrir stream remoto de %q", ErrStreamUnavailable, label)
+	}
+	return fmt.Errorf("audio: reproducción remota de %q cancelada: %w", label, context.Canceled)
+}
+
 func (e *Engine) Play(ctx context.Context, track library.Track) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if e.closing.Load() {
+		return ErrClosed
+	}
+	e.cancelPendingDecode()
 	return e.do(command{kind: cmdPlay, ctx: ctx, track: track})
+}
+
+// PlayStream reproduce una pista remota a partir de un StreamInfo ya resuelto.
+// Rechaza streams vacíos o caducados antes de abrir la salida, cancela/espera
+// cualquier apertura remota anterior, libera el stream remoto activo y
+// descarga fuera del candado del motor para no bloquear Snapshot(); degrada con
+// error claro sin pánico y sin tocar la reproducción local si falla.
+func (e *Engine) PlayStream(ctx context.Context, track library.Track, info source.StreamInfo) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	label := trackLabel(track)
+	if strings.TrimSpace(info.URL) == "" {
+		err := fmt.Errorf("%w: %q sin URL", ErrStreamInvalid, label)
+		e.emitError(err)
+		return err
+	}
+	if !info.ExpiresAt.IsZero() && !time.Now().Before(info.ExpiresAt) {
+		err := fmt.Errorf("%w: %q", ErrStreamExpired, label)
+		e.emitError(err)
+		return err
+	}
+	if e.closing.Load() {
+		return ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return streamCancelError(ctx, label)
+	}
+	e.cancelPendingDecode()
+	_ = e.do(command{kind: cmdPrepareRemoteChange})
+	decodeCtx, finish := e.beginDecode(ctx)
+	defer finish()
+
+	decoder := e.streamDecoder
+	if decoder == nil {
+		decoder = decodeHTTPStream
+	}
+	decoded, format, err := decoder(decodeCtx, info)
+	if err != nil {
+		if decodeCtx.Err() != nil {
+			cancelErr := streamCancelError(decodeCtx, label)
+			if !errors.Is(cancelErr, context.Canceled) {
+				e.emitError(cancelErr)
+			}
+			return cancelErr
+		}
+		wrapped := fmt.Errorf("audio: no se pudo abrir stream remoto de %q: %w", label, NormalizeStreamError(err))
+		e.emitError(wrapped)
+		return wrapped
+	}
+	if decoded == nil {
+		wrapped := fmt.Errorf("audio: decodificador remoto vacío para %q", label)
+		e.emitError(wrapped)
+		return wrapped
+	}
+	if format.SampleRate <= 0 {
+		_ = decoded.Close()
+		wrapped := fmt.Errorf("audio: formato remoto inválido para %q", label)
+		e.emitError(wrapped)
+		return wrapped
+	}
+	safe := &onceCloseStream{StreamSeekCloser: decoded}
+	if decodeCtx.Err() != nil {
+		_ = safe.Close()
+		cancelErr := streamCancelError(decodeCtx, label)
+		if !errors.Is(cancelErr, context.Canceled) {
+			e.emitError(cancelErr)
+		}
+		return cancelErr
+	}
+	if !info.ExpiresAt.IsZero() && !time.Now().Before(info.ExpiresAt) {
+		_ = safe.Close()
+		wrapped := fmt.Errorf("%w: %q", ErrStreamExpired, label)
+		e.emitError(wrapped)
+		return wrapped
+	}
+	err = e.do(command{
+		kind:       cmdPlayStream,
+		ctx:        decodeCtx,
+		track:      track,
+		streamInfo: info,
+		decoded:    safe,
+		format:     format,
+	})
+	if err != nil {
+		_ = safe.Close()
+		if errors.Is(err, context.Canceled) {
+			return fmt.Errorf("audio: reproducción remota de %q cancelada: %w", label, context.Canceled)
+		}
+	}
+	return err
 }
 
 func (e *Engine) Pause() error  { return e.do(command{kind: cmdPause}) }
 func (e *Engine) Resume() error { return e.do(command{kind: cmdResume}) }
-func (e *Engine) Toggle() error { return e.do(command{kind: cmdToggle}) }
-func (e *Engine) Next() error   { return e.do(command{kind: cmdNext}) }
-func (e *Engine) Prev() error   { return e.do(command{kind: cmdPrev}) }
+
+func (e *Engine) Toggle() error {
+	if e.closing.Load() {
+		return ErrClosed
+	}
+	e.cancelPendingDecode()
+	return e.do(command{kind: cmdToggle})
+}
+
+func (e *Engine) Next() error {
+	if e.closing.Load() {
+		return ErrClosed
+	}
+	e.cancelPendingDecode()
+	return e.do(command{kind: cmdNext})
+}
+
+func (e *Engine) Prev() error {
+	if e.closing.Load() {
+		return ErrClosed
+	}
+	e.cancelPendingDecode()
+	return e.do(command{kind: cmdPrev})
+}
 
 func (e *Engine) Seek(delta time.Duration) error {
 	return e.do(command{kind: cmdSeek, delta: delta})
@@ -240,19 +443,34 @@ func (e *Engine) ToggleShuffle() error {
 	return e.do(command{kind: cmdToggleShuffle})
 }
 
+func (e *Engine) ToggleRepeatOne() error {
+	return e.do(command{kind: cmdToggleRepeatOne})
+}
+
+func (e *Engine) SetRepeatOne(enabled bool) error {
+	return e.do(command{kind: cmdSetRepeatOne, enabled: enabled})
+}
+
 func (e *Engine) SetQueue(tracks []library.Track) error {
 	cp := make([]library.Track, len(tracks))
 	copy(cp, tracks)
 	return e.do(command{kind: cmdSetQueue, tracks: cp})
 }
 
-func (e *Engine) Stop() error { return e.do(command{kind: cmdStop}) }
+func (e *Engine) Stop() error {
+	if e.closing.Load() {
+		return ErrClosed
+	}
+	e.cancelPendingDecode()
+	return e.do(command{kind: cmdStop})
+}
 
 func (e *Engine) Errors() <-chan error { return e.errCh }
 
 func (e *Engine) Close() error {
 	e.closeOnce.Do(func() {
 		e.closing.Store(true)
+		e.cancelPendingDecode()
 		select {
 		case e.cmdCh <- command{kind: cmdClose}:
 		case <-e.doneCh:
@@ -274,6 +492,7 @@ func (e *Engine) Snapshot() Snapshot {
 		Duration:   e.duration,
 		Volume:     e.volume,
 		Shuffle:    e.shuffle,
+		RepeatOne:  e.repeatOne,
 		Queue:      append([]library.Track(nil), e.queue...),
 		QueueIndex: e.queueIndex,
 	}
@@ -300,6 +519,12 @@ func (e *Engine) apply(cmd command) error {
 	switch cmd.kind {
 	case cmdPlay:
 		return e.applyPlayLocked(cmd)
+	case cmdPlayStream:
+		return e.applyPlayStreamLocked(cmd)
+	case cmdPlayStreamQueue:
+		return e.applyPlayStreamQueueLocked(cmd)
+	case cmdPrepareRemoteChange:
+		return e.applyPrepareRemoteChangeLocked()
 	case cmdPause:
 		if e.state == StatePlaying && e.stream != nil {
 			e.stream.setPaused(true)
@@ -315,9 +540,9 @@ func (e *Engine) apply(cmd command) error {
 	case cmdToggle:
 		return e.applyToggleLocked()
 	case cmdNext:
-		return e.applyStepLocked(1, true)
+		return e.applyStepLocked(1, true, cmd.ctx)
 	case cmdPrev:
-		return e.applyStepLocked(-1, true)
+		return e.applyStepLocked(-1, true, cmd.ctx)
 	case cmdSeek:
 		if e.stream == nil || e.state == StateStopped {
 			return ErrNoTrack
@@ -334,6 +559,12 @@ func (e *Engine) apply(cmd command) error {
 		e.shuffle = !e.shuffle
 		e.rebuildShuffleOrderLocked()
 		return nil
+	case cmdToggleRepeatOne:
+		e.repeatOne = !e.repeatOne
+		return nil
+	case cmdSetRepeatOne:
+		e.repeatOne = cmd.enabled
+		return nil
 	case cmdSetQueue:
 		return e.applySetQueueLocked(cmd.tracks)
 	case cmdStop:
@@ -348,6 +579,23 @@ func (e *Engine) apply(cmd command) error {
 	}
 }
 
+func (e *Engine) applyPrepareRemoteChangeLocked() error {
+	// Antes de abrir otro stream remoto se libera el remoto activo; un fallo
+	// posterior no toca la pista local, que sigue sonando hasta el cambio.
+	if e.hasCurrent && e.stream != nil && e.currentIsRemoteLocked() {
+		e.stopPlaybackLocked()
+	}
+	return nil
+}
+
+func (e *Engine) currentIsRemoteLocked() bool {
+	if !e.hasCurrent || len(e.streams) == 0 {
+		return false
+	}
+	_, ok := e.streams[streamKey(e.current)]
+	return ok
+}
+
 func (e *Engine) applyPlayLocked(cmd command) error {
 	if cmd.ctx != nil {
 		select {
@@ -356,6 +604,10 @@ func (e *Engine) applyPlayLocked(cmd command) error {
 		default:
 		}
 	}
+
+	// Cambio limpio de pista: se detiene y libera la reproducción actual antes
+	// de abrir la nueva pista local.
+	e.stopPlaybackLocked()
 
 	idx := e.indexOfTrackLocked(cmd.track)
 	if idx < 0 {
@@ -376,7 +628,104 @@ func (e *Engine) applyPlayLocked(cmd command) error {
 	if pos < 0 {
 		pos = 0
 	}
-	return e.attemptCandidatesLocked(rotateOrder(order, pos, len(order)))
+	return e.attemptCandidatesLocked(cmd.ctx, rotateOrder(order, pos, len(order)))
+}
+
+func (e *Engine) applyPlayStreamLocked(cmd command) error {
+	if cmd.ctx != nil {
+		select {
+		case <-cmd.ctx.Done():
+			return cmd.ctx.Err()
+		default:
+		}
+	}
+	if cmd.decoded == nil || strings.TrimSpace(cmd.streamInfo.URL) == "" {
+		return ErrStreamInvalid
+	}
+	label := trackLabel(cmd.track)
+	if !cmd.streamInfo.ExpiresAt.IsZero() && !time.Now().Before(cmd.streamInfo.ExpiresAt) {
+		return fmt.Errorf("%w: %q", ErrStreamExpired, label)
+	}
+
+	idx := e.indexOfTrackLocked(cmd.track)
+	if idx < 0 {
+		e.stopPlaybackLocked()
+		e.hasCurrent = false
+		e.current = library.Track{}
+		e.duration = 0
+		e.queue = []library.Track{cmd.track}
+		e.queueIndex = 0
+		e.rebuildShuffleOrderLocked()
+		idx = 0
+	}
+	e.queueIndex = idx
+	key := streamKey(cmd.track)
+	if e.streams == nil {
+		e.streams = make(map[string]source.StreamInfo)
+	}
+	e.streams[key] = cmd.streamInfo
+	if err := e.startDecodedLocked(idx, cmd.decoded, cmd.format); err != nil {
+		delete(e.streams, key)
+		e.emitError(err)
+		e.state = StateStopped
+		e.hasCurrent = false
+		e.current = library.Track{}
+		e.duration = 0
+		return err
+	}
+	return nil
+}
+
+func (e *Engine) applyPlayStreamQueueLocked(cmd command) error {
+	if cmd.ctx != nil {
+		select {
+		case <-cmd.ctx.Done():
+			return cmd.ctx.Err()
+		default:
+		}
+	}
+	if cmd.decoded == nil || strings.TrimSpace(cmd.streamInfo.URL) == "" {
+		return ErrStreamInvalid
+	}
+	label := "playlist remota"
+	if len(cmd.tracks) > 0 {
+		idx := cmd.index
+		if idx < 0 || idx >= len(cmd.tracks) {
+			idx = 0
+		}
+		label = trackLabel(cmd.tracks[idx])
+	}
+	if !cmd.streamInfo.ExpiresAt.IsZero() && !time.Now().Before(cmd.streamInfo.ExpiresAt) {
+		return fmt.Errorf("%w: %q", ErrStreamExpired, label)
+	}
+	if len(cmd.tracks) == 0 {
+		return ErrEmptyQueue
+	}
+	idx := cmd.index
+	if idx < 0 || idx >= len(cmd.tracks) {
+		idx = 0
+	}
+	// La cola nueva se aplica junto con el stream ya decodificado: un fallo
+	// previo de resolución/decodificación nunca toca la pista/cola actual.
+	e.queue = append([]library.Track(nil), cmd.tracks...)
+	e.queueIndex = idx
+	e.rebuildShuffleOrderLocked()
+	track := e.queue[idx]
+	key := streamKey(track)
+	if e.streams == nil {
+		e.streams = make(map[string]source.StreamInfo)
+	}
+	e.streams[key] = cmd.streamInfo
+	if err := e.startDecodedLocked(idx, cmd.decoded, cmd.format); err != nil {
+		delete(e.streams, key)
+		e.emitError(err)
+		e.state = StateStopped
+		e.hasCurrent = false
+		e.current = library.Track{}
+		e.duration = 0
+		return err
+	}
+	return nil
 }
 
 func (e *Engine) applyToggleLocked() error {
@@ -407,11 +756,14 @@ func (e *Engine) applyToggleLocked() error {
 			pos = 0
 		}
 		e.queueIndex = idx
-		return e.attemptCandidatesLocked(rotateOrder(order, pos, len(order)))
+		return e.attemptCandidatesLocked(context.Background(), rotateOrder(order, pos, len(order)))
 	}
 }
 
-func (e *Engine) applyStepLocked(direction int, wrap bool) error {
+func (e *Engine) applyStepLocked(direction int, wrap bool, ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if len(e.queue) == 0 {
 		return ErrEmptyQueue
 	}
@@ -432,7 +784,7 @@ func (e *Engine) applyStepLocked(direction int, wrap bool) error {
 			idx := ((pos+direction*i)%n + n) % n
 			candidates = append(candidates, order[idx])
 		}
-		return e.attemptCandidatesLocked(candidates)
+		return e.attemptCandidatesLocked(ctx, candidates)
 	}
 
 	// Fin de cola sin loop: detener conservando la pista actual.
@@ -442,7 +794,7 @@ func (e *Engine) applyStepLocked(direction int, wrap bool) error {
 			return nil
 		}
 		candidates := append([]int(nil), order[pos+1:]...)
-		return e.attemptCandidatesLocked(candidates)
+		return e.attemptCandidatesLocked(ctx, candidates)
 	}
 	if pos <= 0 {
 		e.stopPlaybackLocked()
@@ -452,14 +804,33 @@ func (e *Engine) applyStepLocked(direction int, wrap bool) error {
 	for i := pos - 1; i >= 0; i-- {
 		candidates = append(candidates, order[i])
 	}
-	return e.attemptCandidatesLocked(candidates)
+	return e.attemptCandidatesLocked(ctx, candidates)
 }
 
 func (e *Engine) applyEndedLocked(gen uint64) error {
 	if gen != e.gen || e.stream == nil || e.state != StatePlaying {
 		return nil
 	}
-	return e.applyStepLocked(1, false)
+	if e.repeatOne {
+		if idx := e.currentQueueIndexLocked(); idx >= 0 {
+			if err := e.attemptCandidatesLocked(context.Background(), []int{idx}); err == nil {
+				return nil
+			}
+		}
+	}
+	return e.applyStepLocked(1, false, context.Background())
+}
+
+// currentQueueIndexLocked devuelve el índice de la pista sonando en la cola,
+// prefiriendo queueIndex si sigue apuntando a la pista actual.
+func (e *Engine) currentQueueIndexLocked() int {
+	if !e.hasCurrent {
+		return -1
+	}
+	if e.queueIndex >= 0 && e.queueIndex < len(e.queue) && sameTrack(e.queue[e.queueIndex], e.current) {
+		return e.queueIndex
+	}
+	return e.indexOfTrackLocked(e.current)
 }
 
 func (e *Engine) applyStreamErrorLocked(gen uint64, streamErr error) error {
@@ -467,9 +838,9 @@ func (e *Engine) applyStreamErrorLocked(gen uint64, streamErr error) error {
 		return nil
 	}
 	if streamErr != nil {
-		e.emitError(fmt.Errorf("audio: error al decodificar %q: %w", e.current.Path, streamErr))
+		e.emitError(fmt.Errorf("audio: error al decodificar %q: %w", trackLabel(e.current), streamErr))
 	}
-	return e.applyStepLocked(1, false)
+	return e.applyStepLocked(1, false, context.Background())
 }
 
 func (e *Engine) applySetQueueLocked(tracks []library.Track) error {
@@ -511,16 +882,21 @@ func (e *Engine) applySetQueueLocked(tracks []library.Track) error {
 
 // attemptCandidatesLocked intenta iniciar las pistas en orden; ante fallos de
 // decodificación las reporta y continúa con la siguiente (degradación elegante).
-func (e *Engine) attemptCandidatesLocked(candidates []int) error {
+func (e *Engine) attemptCandidatesLocked(ctx context.Context, candidates []int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if len(candidates) == 0 {
 		return ErrEmptyQueue
 	}
+	// La pista anterior se suelta antes de decodificar la siguiente.
+	e.stopPlaybackLocked()
 	var failures []error
 	for _, idx := range candidates {
 		if idx < 0 || idx >= len(e.queue) {
 			continue
 		}
-		err := e.tryStartLocked(idx)
+		err := e.tryStartLocked(ctx, idx)
 		if err == nil {
 			for _, f := range failures {
 				e.emitError(f)
@@ -542,20 +918,43 @@ func (e *Engine) attemptCandidatesLocked(candidates []int) error {
 	return failures[len(failures)-1]
 }
 
-func (e *Engine) tryStartLocked(idx int) error {
+func (e *Engine) tryStartLocked(ctx context.Context, idx int) error {
 	track := e.queue[idx]
-	decoded, format, err := e.decoder(track.Path)
-	if err != nil {
-		return fmt.Errorf("audio: no se pudo decodificar %q: %w", track.Path, err)
+	var (
+		decoded beep.StreamSeekCloser
+		format  beep.Format
+		err     error
+	)
+	if info, ok := e.streams[streamKey(track)]; ok {
+		if !info.ExpiresAt.IsZero() && !time.Now().Before(info.ExpiresAt) {
+			return fmt.Errorf("audio: stream remoto caducado %q: %w", trackLabel(track), ErrStreamExpired)
+		}
+		dec := e.streamDecoder
+		if dec == nil {
+			dec = decodeHTTPStream
+		}
+		decoded, format, err = dec(ctx, info)
+		if err != nil {
+			return fmt.Errorf("audio: no se pudo abrir stream remoto %q: %w", trackLabel(track), NormalizeStreamError(err))
+		}
+	} else {
+		decoded, format, err = e.decoder(track.Path)
+		if err != nil {
+			return fmt.Errorf("audio: no se pudo decodificar %q: %w", track.Path, err)
+		}
 	}
 	if decoded == nil {
-		return fmt.Errorf("audio: decodificador vacío para %q", track.Path)
+		return fmt.Errorf("audio: decodificador vacío para %q", trackLabel(track))
 	}
 	if format.SampleRate <= 0 {
 		_ = decoded.Close()
-		return fmt.Errorf("audio: formato inválido para %q", track.Path)
+		return fmt.Errorf("audio: formato inválido para %q", trackLabel(track))
 	}
+	return e.startDecodedLocked(idx, decoded, format)
+}
 
+func (e *Engine) startDecodedLocked(idx int, decoded beep.StreamSeekCloser, format beep.Format) error {
+	track := e.queue[idx]
 	duration := track.Duration
 	if decoded.Len() > 0 {
 		duration = samplesToDuration(int64(decoded.Len()), format.SampleRate)
@@ -585,7 +984,7 @@ func (e *Engine) tryStartLocked(idx int) error {
 	if err := e.sink.Play(st); err != nil {
 		_ = st.Close()
 		e.state = StateStopped
-		return fmt.Errorf("audio: no se pudo iniciar la salida para %q: %w", track.Path, err)
+		return fmt.Errorf("audio: no se pudo iniciar la salida para %q: %w", trackLabel(track), err)
 	}
 
 	e.stream = st
@@ -642,6 +1041,29 @@ func (e *Engine) rebuildShuffleOrderLocked() {
 		order[i], order[j] = order[j], order[i]
 	}
 	e.shuffleOrder = order
+}
+
+func streamKey(track library.Track) string {
+	if track.ID != "" {
+		return "id:" + track.ID
+	}
+	if track.Path != "" {
+		return "path:" + track.Path
+	}
+	return "title:" + track.Title + "|" + track.Artist
+}
+
+func trackLabel(track library.Track) string {
+	if p := strings.TrimSpace(track.Path); p != "" {
+		return p
+	}
+	if t := strings.TrimSpace(track.Title); t != "" {
+		return t
+	}
+	if id := strings.TrimSpace(track.ID); id != "" {
+		return id
+	}
+	return "pista"
 }
 
 func (e *Engine) indexOfTrackLocked(track library.Track) int {

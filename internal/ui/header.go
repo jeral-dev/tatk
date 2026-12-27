@@ -47,6 +47,8 @@ func (m *Model) headerSummary() string {
 	switch {
 	case m.loading && len(m.tracks) == 0:
 		return "escaneando biblioteca…"
+	case m.reloading:
+		return "recargando biblioteca…"
 	case m.scanErr != nil:
 		return "! " + m.scanErr.Error()
 	default:

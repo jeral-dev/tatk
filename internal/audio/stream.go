@@ -108,7 +108,11 @@ func (t *trackStream) Stream(samples [][2]float64) (n int, ok bool) {
 			t.meter.process(samples[:n])
 		}
 	}
-	if !ok {
+	// beep.Mixer retira el streamer en cuanto una lectura devuelve menos
+	// muestras de las pedidas, aunque ok siga siendo true (mp3, flac y el
+	// resampler devuelven un último bloque parcial). Detectamos el final aquí
+	// para no depender de una lectura posterior que el mixer ya no hará.
+	if !ok || n < len(samples) {
 		t.drained = true
 		if err := t.source.Err(); err != nil {
 			if !t.errorReported {

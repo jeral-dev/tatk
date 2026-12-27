@@ -30,6 +30,9 @@ const (
 	hitSettingsRow
 	hitSettingsVolumeMinus
 	hitSettingsVolumePlus
+	hitRemotePanel
+	hitRemoteSearch
+	hitRemoteRow
 	hitStartButton
 )
 
@@ -92,11 +95,11 @@ func (m *Model) registerPanelHit(kind hitKind, r rect) {
 	m.addHit(kind, r.x, r.y, r.w, r.h, 0)
 }
 
-func (m *Model) registerRowHits(kind hitKind, r rect, hasSearch bool, cursor, count int) {
+func (m *Model) registerRowHits(kind hitKind, r rect, hasSearch bool, cursor, count, topRows int) {
 	if count <= 0 || r.empty() {
 		return
 	}
-	listH := panelListRows(r.h, hasSearch)
+	listH := panelListRows(r.h, hasSearch) - topRows
 	if listH <= 0 {
 		return
 	}
@@ -105,6 +108,7 @@ func (m *Model) registerRowHits(kind hitKind, r rect, hasSearch bool, cursor, co
 	if hasSearch {
 		y0++
 	}
+	y0 += topRows
 	for i := start; i < end; i++ {
 		m.addHit(kind, r.x, y0+i-start, r.w, 1, i)
 	}
@@ -230,17 +234,31 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) tea.Cmd {
 	case hitSettingsRow:
 		return m.handleSettingsRowClick(z.index)
 	case hitSettingsVolumeMinus:
-		if m.settingsEditingLibrary {
+		if m.settingsEditingLibrary || m.settingsEditingExtractor {
 			return nil
 		}
 		m.settingsCursor = clampInt(z.index, 0, int(settingsCount)-1)
 		m.adjustSettingsVolume(-volumeStep)
 	case hitSettingsVolumePlus:
-		if m.settingsEditingLibrary {
+		if m.settingsEditingLibrary || m.settingsEditingExtractor {
 			return nil
 		}
 		m.settingsCursor = clampInt(z.index, 0, int(settingsCount)-1)
 		m.adjustSettingsVolume(volumeStep)
+	case hitRemotePanel:
+		return nil
+	case hitRemoteSearch:
+		if m.remoteOpen && m.activeRemote() {
+			m.remoteTyping = true
+		}
+	case hitRemoteRow:
+		if !m.remoteOpen || m.remoteResolving {
+			return nil
+		}
+		m.moveRemoteTo(z.index)
+		if m.registerRowClick(z) {
+			return m.playRemoteSelectionCmd()
+		}
 	case hitProgress:
 		return m.beginSeek(z, msg.X)
 	}
@@ -307,8 +325,14 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) tea.Cmd {
 		return nil
 	}
 	if m.settingsOpen {
-		if !m.settingsEditingLibrary {
+		if !m.settingsEditingLibrary && !m.settingsEditingExtractor {
 			m.moveSettingsCursor(dir)
+		}
+		return nil
+	}
+	if m.remoteOpen {
+		if !m.remoteTyping {
+			m.moveRemoteCursor(dir)
 		}
 		return nil
 	}

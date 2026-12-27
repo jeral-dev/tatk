@@ -44,7 +44,6 @@ type Track struct {
 	Duration    time.Duration
 	Size        int64
 	TrackNumber int
-	Lyrics      string
 	Artwork     Artwork
 }
 
@@ -62,16 +61,34 @@ var (
 	ErrUnsupportedFormat = errors.New("library: formato no soportado (solo .mp3, .ogg y .flac)")
 )
 
-// Scanner implementa LibraryScanner sobre un directorio raíz.
+// Scanner implementa LibraryScanner sobre un directorio raíz y raíces
+// adicionales (por ejemplo <Música>/Downloads). Cada raíz se escanea de forma
+// independiente: sus archivos sueltos son «Sin álbum» y sus subcarpetas álbumes.
 type Scanner struct {
-	Root string
+	Root       string
+	ExtraRoots []string
 }
 
 func NewScanner(root string) *Scanner {
 	return &Scanner{Root: root}
 }
 
-// Scan recorre Root: archivos en la raíz -> AlbumUnknown; cada subcarpeta -> un álbum.
+// NewScannerWithExtraRoots crea un escáner que añade raíces adicionales a la
+// principal. Las raíces inexistentes o que solapan con otra raíz se ignoran
+// para no duplicar pistas.
+func NewScannerWithExtraRoots(root string, extraRoots ...string) *Scanner {
+	s := &Scanner{Root: root}
+	for _, extra := range extraRoots {
+		extra = strings.TrimSpace(extra)
+		if extra != "" {
+			s.ExtraRoots = append(s.ExtraRoots, extra)
+		}
+	}
+	return s
+}
+
+// Scan recorre Root (y ExtraRoots): archivos en la raíz -> AlbumUnknown;
+// cada subcarpeta -> un álbum.
 func (s *Scanner) Scan(ctx context.Context) ([]Track, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -84,6 +101,115 @@ func (s *Scanner) Scan(ctx context.Context) ([]Track, error) {
 		}
 		root = dir
 	}
+	roots := resolveScanRoots(root, s.ExtraRoots)
+
+	tracks := make([]Track, 0)
+	seenIDs := make(map[string]bool)
+	for _, scanRoot := range roots {
+		rootTracks, err := scanDirectory(ctx, scanRoot)
+		if err != nil {
+			return nil, err
+		}
+		for i := range rootTracks {
+			prefix := filepath.Base(scanRoot)
+			rootTracks[i].ID = uniqueTrackID(rootTracks[i].ID, prefix, seenIDs)
+		}
+		tracks = append(tracks, rootTracks...)
+	}
+
+	sort.SliceStable(tracks, func(i, j int) bool {
+		a, b := tracks[i], tracks[j]
+		if a.Album != b.Album {
+			return a.Album < b.Album
+		}
+		if a.TrackNumber != b.TrackNumber {
+			if a.TrackNumber == 0 {
+				return false
+			}
+			if b.TrackNumber == 0 {
+				return true
+			}
+			return a.TrackNumber < b.TrackNumber
+		}
+		if a.Title != b.Title {
+			return a.Title < b.Title
+		}
+		return a.Path < b.Path
+	})
+	return tracks, nil
+}
+
+func resolveScanRoots(primary string, extras []string) []string {
+	roots := []string{primary}
+	primaryAbs := cleanComparePath(primary)
+	for _, extra := range extras {
+		extra = strings.TrimSpace(extra)
+		if extra == "" {
+			continue
+		}
+		info, err := os.Stat(extra)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		extraAbs := cleanComparePath(extra)
+		if pathsOverlap(primaryAbs, extraAbs) {
+			continue
+		}
+		overlaps := false
+		for _, existing := range roots[1:] {
+			if pathsOverlap(cleanComparePath(existing), extraAbs) {
+				overlaps = true
+				break
+			}
+		}
+		if overlaps {
+			continue
+		}
+		roots = append(roots, extra)
+	}
+	return roots
+}
+
+func cleanComparePath(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	return filepath.Clean(path)
+}
+
+func pathsOverlap(a, b string) bool {
+	return pathWithin(a, b) || pathWithin(b, a)
+}
+
+func pathWithin(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func uniqueTrackID(id, prefix string, seen map[string]bool) string {
+	if !seen[id] {
+		seen[id] = true
+		return id
+	}
+	base := strings.TrimSpace(filepath.ToSlash(prefix))
+	if base == "" {
+		base = "extra"
+	}
+	candidate := base + "/" + id
+	for n := 2; seen[candidate]; n++ {
+		candidate = fmt.Sprintf("%s-%d/%s", base, n, id)
+	}
+	seen[candidate] = true
+	return candidate
+}
+
+func scanDirectory(ctx context.Context, root string) ([]Track, error) {
 	info, err := os.Stat(root)
 	if err != nil {
 		return nil, fmt.Errorf("library: no se pudo abrir la biblioteca %q: %w", root, err)
@@ -120,26 +246,6 @@ func (s *Scanner) Scan(ctx context.Context) ([]Track, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	sort.SliceStable(tracks, func(i, j int) bool {
-		a, b := tracks[i], tracks[j]
-		if a.Album != b.Album {
-			return a.Album < b.Album
-		}
-		if a.TrackNumber != b.TrackNumber {
-			if a.TrackNumber == 0 {
-				return false
-			}
-			if b.TrackNumber == 0 {
-				return true
-			}
-			return a.TrackNumber < b.TrackNumber
-		}
-		if a.Title != b.Title {
-			return a.Title < b.Title
-		}
-		return a.Path < b.Path
-	})
 	return tracks, nil
 }
 

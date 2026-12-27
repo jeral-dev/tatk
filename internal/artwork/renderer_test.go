@@ -53,6 +53,89 @@ func TestResizeRGBASolidAndIdentity(t *testing.T) {
 	}
 }
 
+func TestResizeRGBAExactGridAndSmoothBilinear(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	src.SetRGBA(0, 0, color.RGBA{255, 0, 0, 255})
+	src.SetRGBA(1, 0, color.RGBA{0, 255, 0, 255})
+	src.SetRGBA(0, 1, color.RGBA{0, 0, 255, 255})
+	src.SetRGBA(1, 1, color.RGBA{255, 255, 0, 255})
+
+	const cols, rows = 3, 2
+	out := resizeRGBA(src, cols, rows*2)
+	if len(out) != cols*rows*2 {
+		t.Fatalf("len(resizeRGBA) = %d, quiero %d (cols x rows*2)", len(out), cols*rows*2)
+	}
+	// El píxel central debe ser una mezcla suave, no un copia exacta de un
+	// vecino (nearest-neighbor).
+	center := out[1*cols+1]
+	if center == (color.RGBA{255, 0, 0, 255}) || center == (color.RGBA{0, 255, 0, 255}) ||
+		center == (color.RGBA{0, 0, 255, 255}) || center == (color.RGBA{255, 255, 0, 255}) {
+		t.Fatalf("el escalado devolvió un color fuente sin interpolar: %+v", center)
+	}
+	if center.R == 0 || center.R == 255 || center.G == 0 || center.G == 255 ||
+		center.B == 0 || center.B == 255 {
+		t.Fatalf("canales sin mezcla bilineal: %+v", center)
+	}
+	if resizeSampleCount(8, 64) <= 1 {
+		t.Fatal("la reducción fuerte debe usar supermuestreo bilineal")
+	}
+	if resizeSampleCount(64, 8) != 1 {
+		t.Fatal("la ampliación debe usar una muestra bilineal")
+	}
+}
+
+func TestCropBlackBarsAndRenderExactHalfBlocks(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 16, 18))
+	// Barras negras obvias arriba (3 filas) y abajo (3 filas).
+	for y := 0; y < 18; y++ {
+		for x := 0; x < 16; x++ {
+			img.SetRGBA(x, y, color.RGBA{0, 0, 0, 255})
+		}
+	}
+	content := color.RGBA{20, 90, 190, 255}
+	for y := 3; y < 15; y++ {
+		for x := 0; x < 16; x++ {
+			img.SetRGBA(x, y, content)
+		}
+	}
+	cropped := cropBlackBars(img)
+	b := cropped.Bounds()
+	if b.Dx() != 16 || b.Dy() != 12 {
+		t.Fatalf("bounds tras recortar barras = %v, quiero 16x12", b)
+	}
+	if got := rgbaAt(cropped, b.Min.X, b.Min.Y); got != content {
+		t.Fatalf("primera fila tras recorte = %+v, quiero %+v", got, content)
+	}
+
+	lines := renderImage(img, 8, 4)
+	if len(lines) != 4 {
+		t.Fatalf("len(renderImage) = %d, quiero 4", len(lines))
+	}
+	for i, line := range lines {
+		if got := strings.Count(line, UpperHalfBlock); got != 8 {
+			t.Errorf("fila %d: %d half-blocks, quiero 8 (cols exactas)", i, got)
+		}
+		if strings.Contains(line, "38;2;0;0;0") || strings.Contains(line, "48;2;0;0;0") {
+			t.Errorf("fila %d conserva barras negras: %q", i, line)
+		}
+	}
+
+	// Una imagen totalmente negra o con transparencia no debe recortarse.
+	allBlack := solidImage(4, 4, color.RGBA{0, 0, 0, 255})
+	if got := cropBlackBars(allBlack).Bounds(); got.Dx() != 4 || got.Dy() != 4 {
+		t.Fatalf("imagen toda negra recortada a %v", got)
+	}
+	withAlpha := image.NewRGBA(image.Rect(0, 0, 4, 6))
+	for y := 2; y < 4; y++ {
+		for x := 0; x < 4; x++ {
+			withAlpha.SetRGBA(x, y, color.RGBA{200, 10, 10, 255})
+		}
+	}
+	if got := cropBlackBars(withAlpha).Bounds(); got.Dx() != 4 || got.Dy() != 6 {
+		t.Fatalf("PNG con transparencia recortado a %v", got)
+	}
+}
+
 func TestPlaceholderASCII(t *testing.T) {
 	for _, tc := range []struct{ cols, rows int }{{30, 8}, {12, 5}, {4, 3}, {3, 3}, {1, 1}, {10, 2}} {
 		lines := Placeholder(tc.cols, tc.rows)

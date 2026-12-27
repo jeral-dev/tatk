@@ -11,6 +11,7 @@ import (
 	"github.com/jeral-dev/takt/internal/audio"
 	"github.com/jeral-dev/takt/internal/config"
 	"github.com/jeral-dev/takt/internal/library"
+	"github.com/jeral-dev/takt/internal/source"
 )
 
 const (
@@ -38,9 +39,19 @@ type Deps struct {
 	LibraryDir string
 	ConfigPath string // opcional: ruta de config.json para guardar Ajustes
 	AddonsDir  string // opcional: carpeta addons/ para temas JSON
+	// DownloadDir es la carpeta de destino de descargas (por defecto
+	// <Música>/Downloads). Favorites/FavoritesPath persisten favorites.json.
+	DownloadDir   string
+	Favorites     []config.Favorite
+	FavoritesPath string
 	// ScannerFactory permite crear un escáner al cambiar la biblioteca desde
 	// Ajustes. Si es nil se usa library.NewScanner.
 	ScannerFactory func(dir string) library.LibraryScanner
+	// Remote y RemoteFactory habilitan la fuente remota (YouTube Music).
+	// Si RemoteFactory no es nil, la UI recrea la fuente al cambiar el
+	// extractor desde Ajustes.
+	Remote        RemoteService
+	RemoteFactory RemoteFactory
 }
 
 type tickMsg time.Time
@@ -48,6 +59,7 @@ type tickMsg time.Time
 type libraryLoadedMsg struct {
 	tracks []library.Track
 	err    error
+	reload bool
 }
 
 type playerErrMsg struct {
@@ -64,6 +76,12 @@ type Model struct {
 	libraryDir     string
 	configPath     string
 	addonsDir      string
+	downloadDir    string
+	favorites      []config.Favorite
+	favoritesPath  string
+	downloading    bool
+	reloading      bool
+	reloadPending  bool
 	errCh          <-chan error
 	errClosed      bool
 
@@ -87,15 +105,33 @@ type Model struct {
 	queueOpen    bool
 	queueCursor  int
 
-	settingsOpen           bool
-	settingsCursor         int
-	settingsTheme          string
-	settingsVolume         float64
-	settingsLibrary        string
-	settingsLibraryInput   string
-	settingsEditingLibrary bool
-	themes                 []config.Theme
-	themeWarnings          []string
+	settingsOpen             bool
+	settingsCursor           int
+	settingsTheme            string
+	settingsVolume           float64
+	settingsLibrary          string
+	settingsLibraryInput     string
+	settingsEditingLibrary   bool
+	settingsYTMusic          bool
+	settingsExtractor        string
+	settingsExtractorInput   string
+	settingsEditingExtractor bool
+	themes                   []config.Theme
+	themeWarnings            []string
+
+	remote          RemoteService
+	remoteFactory   RemoteFactory
+	remoteOpen      bool
+	remoteTyping    bool
+	remoteQuery     string
+	remoteResults   []source.TrackRef
+	remoteCursor    int
+	remoteLoading   bool
+	remoteErr       error
+	remoteResolving bool
+	remoteFavView   bool
+	remoteFavCursor int
+	remoteArt       map[string]string
 
 	snap        audio.Snapshot
 	volume      float64
@@ -126,21 +162,40 @@ func NewModel(deps Deps) *Model {
 		factory = func(dir string) library.LibraryScanner { return library.NewScanner(dir) }
 	}
 	m := &Model{
-		player:          deps.Player,
-		renderer:        deps.Renderer,
-		scanner:         deps.Scanner,
-		scannerFactory:  factory,
-		cfg:             cfg,
-		libraryDir:      deps.LibraryDir,
-		configPath:      deps.ConfigPath,
-		addonsDir:       deps.AddonsDir,
-		loading:         deps.Scanner != nil,
-		focus:           focusAlbums,
-		menuOpen:        true,
-		volume:          clamp01(deps.Config.Volume),
-		settingsTheme:   cfg.Theme,
-		settingsVolume:  clamp01(deps.Config.Volume),
-		settingsLibrary: cfg.LibraryDir,
+		player:            deps.Player,
+		renderer:          deps.Renderer,
+		scanner:           deps.Scanner,
+		scannerFactory:    factory,
+		cfg:               cfg,
+		libraryDir:        deps.LibraryDir,
+		configPath:        deps.ConfigPath,
+		addonsDir:         deps.AddonsDir,
+		downloadDir:       deps.DownloadDir,
+		favorites:         append([]config.Favorite(nil), deps.Favorites...),
+		favoritesPath:     deps.FavoritesPath,
+		loading:           deps.Scanner != nil,
+		focus:             focusAlbums,
+		menuOpen:          true,
+		volume:            clamp01(deps.Config.Volume),
+		settingsTheme:     cfg.Theme,
+		settingsVolume:    clamp01(deps.Config.Volume),
+		settingsLibrary:   cfg.LibraryDir,
+		settingsYTMusic:   cfg.YTMusicEnabled,
+		settingsExtractor: cfg.YTMusicExtractor,
+		remote:            deps.Remote,
+		remoteFactory:     deps.RemoteFactory,
+		remoteArt:         make(map[string]string),
+	}
+	if len(m.favorites) == 0 && m.favoritesPath != "" {
+		if loaded, err := config.LoadFavoritesFile(m.favoritesPath); err == nil {
+			m.favorites = loaded
+		}
+	}
+	if m.settingsExtractor == "" {
+		m.settingsExtractor = m.effectiveExtractor()
+	}
+	if m.cfg.YTMusicEnabled && m.remote == nil && m.remoteFactory != nil {
+		m.remote = m.remoteFactory(m.effectiveExtractor())
 	}
 	if m.player != nil {
 		m.snap = m.player.Snapshot()
@@ -184,6 +239,13 @@ func initAudioCmd(player audio.Player, cfg config.Config) tea.Cmd {
 				return playerErrMsg{err: err}
 			}
 		}
+		if cfg.RepeatOne {
+			if rp, ok := player.(audio.RepeatOnePlayer); ok {
+				if err := rp.SetRepeatOne(true); err != nil {
+					return playerErrMsg{err: err}
+				}
+			}
+		}
 		return nil
 	}
 }
@@ -204,9 +266,32 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.menuOpen {
 			return m, m.handleMenuClick(msg)
 		}
+		if msg.Button == tea.MouseLeft {
+			if z, ok := m.hitAt(msg.X, msg.Y); ok {
+				extra := z.kind >= hitExtraBase || (m.remoteOpen && m.remoteFavView && z.kind == hitRemoteRow)
+				if extra {
+					if cmd, handled := m.handleExtraMouseClick(z); handled {
+						return m, cmd
+					}
+				}
+			}
+		}
 		return m, m.handleMouseClick(msg)
 	case tea.MouseWheelMsg:
 		if m.menuOpen {
+			return m, nil
+		}
+		if m.remoteOpen && m.remoteFavView && !m.remoteTyping {
+			dir := 0
+			switch msg.Button {
+			case tea.MouseWheelUp:
+				dir = -1
+			case tea.MouseWheelDown:
+				dir = 1
+			}
+			if dir != 0 {
+				m.moveFavoriteCursor(dir)
+			}
 			return m, nil
 		}
 		return m, m.handleMouseWheel(msg)
@@ -223,7 +308,32 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tickCmd()
 	case libraryLoadedMsg:
 		m.onLibraryLoaded(msg)
+		if msg.reload {
+			if m.reloadPending && !m.reloading {
+				m.reloadPending = false
+				if scanner := m.ensureScanner(); scanner != nil {
+					m.reloading = true
+					return m, scanReloadCmd(scanner)
+				}
+			}
+			return m, nil
+		}
 		return m, m.initialQueueCmd()
+	case downloadMsg:
+		return m, m.onDownloadDone(msg)
+	case remotePrefetchMsg:
+		if msg.err != nil {
+			m.setWarning("precarga de favoritos: " + msg.err.Error())
+		}
+		return m, nil
+	case remoteSearchMsg:
+		m.onRemoteSearch(msg)
+		return m, nil
+	case remoteResolveMsg:
+		return m, m.onRemoteResolve(msg)
+	case remoteArtMsg:
+		m.onRemoteArt(msg)
+		return m, nil
 	case playerErrMsg:
 		m.setError(msg.err)
 		return m, nil
@@ -266,6 +376,10 @@ func (m *Model) drainErrors() {
 
 func (m *Model) onLibraryLoaded(msg libraryLoadedMsg) {
 	m.loading = false
+	if msg.reload {
+		m.onLibraryReloaded(msg)
+		return
+	}
 	m.scanErr = msg.err
 	if msg.err != nil {
 		m.tracks = nil
@@ -325,6 +439,78 @@ func (m *Model) onLibraryLoaded(msg libraryLoadedMsg) {
 
 func trackMatchesLast(t library.Track, last string) bool {
 	return t.ID == last || t.Path == last || t.Title == last
+}
+
+// onLibraryReloaded reconcilia un reescaneo en segundo plano sin tocar la
+// reproducción activa: conserva álbum/pista seleccionados si siguen existiendo
+// y ajusta los cursores a un índice seguro si desaparecieron.
+func (m *Model) onLibraryReloaded(msg libraryLoadedMsg) {
+	m.reloading = false
+	if msg.err != nil {
+		m.scanErr = msg.err
+		m.setError(msg.err)
+		return
+	}
+	m.scanErr = nil
+	oldAlbum := m.selectedAlbum
+	oldAlbumCursor := m.albumCursor
+	oldSongCursor := m.songCursor
+	oldTrackID := ""
+	if oldAlbum != "" {
+		if songs := m.albumTracks[oldAlbum]; len(songs) > 0 {
+			oldTrackID = songs[clampInt(oldSongCursor, 0, len(songs)-1)].ID
+		}
+	}
+	m.tracks = msg.tracks
+	m.rebuildAlbums()
+	albums := m.filteredAlbums()
+	if len(albums) == 0 {
+		m.selectedAlbum = ""
+		m.albumCursor = 0
+		m.songCursor = 0
+		return
+	}
+
+	desiredAlbum := oldAlbum
+	var oldTrack *library.Track
+	if oldTrackID != "" {
+		for i := range m.tracks {
+			if m.tracks[i].ID == oldTrackID {
+				t := m.tracks[i]
+				oldTrack = &t
+				desiredAlbum = t.Album
+				break
+			}
+		}
+	}
+	albumIdx := -1
+	for i, name := range albums {
+		if name == desiredAlbum {
+			albumIdx = i
+			break
+		}
+	}
+	if albumIdx < 0 {
+		albumIdx = clampInt(oldAlbumCursor, 0, len(albums)-1)
+	}
+	m.albumCursor = albumIdx
+	m.selectedAlbum = albums[albumIdx]
+	m.songCursor = 0
+	songs := m.visibleSongs()
+	if len(songs) == 0 {
+		return
+	}
+	if oldTrack != nil {
+		for i, t := range songs {
+			if t.ID == oldTrack.ID || t.Path == oldTrack.Path {
+				m.songCursor = i
+				break
+			}
+		}
+	} else if oldAlbum == m.selectedAlbum {
+		m.songCursor = clampInt(oldSongCursor, 0, len(songs)-1)
+	}
+	m.clampCursors()
 }
 
 func (m *Model) rebuildAlbums() {
@@ -424,6 +610,16 @@ func (m *Model) clampCursors() {
 	} else {
 		m.queueCursor = clampInt(m.queueCursor, 0, len(m.snap.Queue)-1)
 	}
+	if len(m.remoteResults) == 0 {
+		m.remoteCursor = 0
+	} else {
+		m.remoteCursor = clampInt(m.remoteCursor, 0, len(m.remoteResults)-1)
+	}
+	if len(m.favorites) == 0 {
+		m.remoteFavCursor = 0
+	} else {
+		m.remoteFavCursor = clampInt(m.remoteFavCursor, 0, len(m.favorites)-1)
+	}
 }
 
 func (m *Model) currentSnapshot() audio.Snapshot {
@@ -437,7 +633,7 @@ func (m *Model) setError(err error) {
 	if err == nil {
 		return
 	}
-	m.status = err.Error()
+	m.status = remoteErrorText(err)
 	m.statusErr = true
 	m.statusUntil = time.Now().Add(errorStatusDuration)
 }
@@ -485,6 +681,13 @@ func (m *Model) Shuffle() bool {
 	return m.snap.Shuffle
 }
 
+func (m *Model) RepeatOne() bool {
+	if m.player != nil {
+		return m.player.Snapshot().RepeatOne
+	}
+	return m.snap.RepeatOne
+}
+
 func (m *Model) SelectedAlbum() string {
 	return m.selectedAlbum
 }
@@ -510,4 +713,20 @@ func (m *Model) Theme() string {
 // (vacía significa la predeterminada) para que main la persista al salir.
 func (m *Model) LibraryDir() string {
 	return m.cfg.LibraryDir
+}
+
+// YTMusicEnabled indica si YouTube Music está habilitado en la configuración
+// activa para que main la persista al salir.
+func (m *Model) YTMusicEnabled() bool {
+	return m.cfg.YTMusicEnabled
+}
+
+// YTMusicExtractor devuelve el comando extractor configurado para YouTube Music.
+func (m *Model) YTMusicExtractor() string {
+	return m.effectiveExtractor()
+}
+
+// Favorites devuelve una copia de las canciones favoritas para persistirlas.
+func (m *Model) Favorites() []config.Favorite {
+	return append([]config.Favorite(nil), m.favorites...)
 }

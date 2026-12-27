@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -20,14 +21,67 @@ const (
 	settingsTheme settingsItem = iota
 	settingsVolume
 	settingsLibrary
+	settingsYTMusic
+	settingsExtractor
+	settingsClearCache
 	settingsReload
 	settingsSave
 	settingsClose
 	settingsCount
 )
 
-const settingsHint = "↑/↓ mover · ←/→ cambiar · Enter activar/editar · r recargar · Esc cerrar · clic"
+const settingsHint = "Ajustes: ↑/↓ mover · ←/→ cambiar · Enter activar/editar · r recargar · Esc cerrar · clic"
 const settingsEditHint = "Escribe la ruta de la carpeta · Enter confirmar · Esc cancelar · Ctrl+U limpiar"
+const settingsExtractorEditHint = "Escribe el comando extractor (ej. yt-dlp) · Enter confirmar · Esc cancelar · Ctrl+U limpiar"
+
+var settingsGuideSegments = []string{
+	"Espacio:play/pausa",
+	"Tab:panel",
+	"Enter:play",
+	"n/b:pista",
+	"←/→:±5s",
+	"-/+:vol",
+	"s:shuffle",
+	"/:buscar",
+	"y:YT Music",
+	"q:cola",
+	"o:ajustes",
+	"ratón:clic/doble clic/rueda",
+	"ctrl+c:salir",
+}
+
+// wrapHintSegments empaqueta la guía de controles en líneas del ancho dado.
+func wrapHintSegments(segments []string, width int) []string {
+	if width <= 0 {
+		return nil
+	}
+	lines := make([]string, 0, len(segments))
+	current := ""
+	for _, seg := range segments {
+		if seg == "" {
+			continue
+		}
+		if current == "" {
+			current = seg
+			continue
+		}
+		if ansi.StringWidth(current)+3+ansi.StringWidth(seg) <= width {
+			current += " · " + seg
+			continue
+		}
+		lines = append(lines, current)
+		current = seg
+	}
+	if current != "" {
+		lines = append(lines, current)
+	}
+	for i := range lines {
+		if ansi.StringWidth(lines[i]) > width {
+			lines[i] = clipText(lines[i], width)
+		}
+	}
+	return lines
+}
 
 func (m *Model) loadThemeCatalog(announce bool) {
 	var themes []config.Theme
@@ -113,6 +167,10 @@ func (m *Model) openSettings() {
 	m.settingsLibrary = m.cfg.LibraryDir
 	m.settingsLibraryInput = ""
 	m.settingsEditingLibrary = false
+	m.settingsYTMusic = m.cfg.YTMusicEnabled
+	m.settingsExtractor = m.effectiveExtractor()
+	m.settingsExtractorInput = ""
+	m.settingsEditingExtractor = false
 	applyTheme(m.themeForID(m.settingsTheme))
 }
 
@@ -125,6 +183,10 @@ func (m *Model) closeSettings() {
 	m.settingsLibrary = m.cfg.LibraryDir
 	m.settingsLibraryInput = ""
 	m.settingsEditingLibrary = false
+	m.settingsYTMusic = m.cfg.YTMusicEnabled
+	m.settingsExtractor = m.effectiveExtractor()
+	m.settingsExtractorInput = ""
+	m.settingsEditingExtractor = false
 	applyTheme(m.themeForID(m.settingsTheme))
 	m.settingsOpen = false
 	m.settingsCursor = 0
@@ -255,6 +317,89 @@ func (m *Model) handleSettingsLibraryInputKey(msg tea.KeyPressMsg, key string) t
 	return nil
 }
 
+func (m *Model) beginSettingsExtractorEdit() {
+	m.settingsCursor = int(settingsExtractor)
+	input := strings.TrimSpace(m.settingsExtractor)
+	if input == "" {
+		input = config.DefaultYTMusicExtractor
+	}
+	m.settingsExtractorInput = input
+	m.settingsEditingExtractor = true
+	m.setInfo("Editando extractor de YouTube Music · Enter confirmar · Esc cancelar")
+}
+
+func (m *Model) cancelSettingsExtractorEdit() {
+	m.settingsEditingExtractor = false
+	m.settingsExtractorInput = ""
+	m.setInfo("Edición de extractor cancelada")
+}
+
+func (m *Model) confirmSettingsExtractorEdit() {
+	raw := normalizeLibraryInput(m.settingsExtractorInput)
+	if raw == "" {
+		raw = config.DefaultYTMusicExtractor
+	}
+	m.settingsExtractor = raw
+	m.settingsEditingExtractor = false
+	m.settingsExtractorInput = ""
+	m.setInfo("Extractor: " + raw + " · pulsa Guardar y aplicar")
+}
+
+func (m *Model) handleSettingsExtractorInputKey(msg tea.KeyPressMsg, key string) tea.Cmd {
+	switch key {
+	case "esc":
+		m.cancelSettingsExtractorEdit()
+		return nil
+	case "enter":
+		m.confirmSettingsExtractorEdit()
+		return nil
+	case "backspace":
+		m.settingsExtractorInput = removeLastRune(m.settingsExtractorInput)
+		return nil
+	case "ctrl+u":
+		m.settingsExtractorInput = ""
+		return nil
+	}
+	text := msg.Key().Text
+	if text == "" && key == "space" {
+		text = " "
+	}
+	if text != "" && msg.Key().Mod&(tea.ModCtrl|tea.ModAlt|tea.ModMeta) == 0 {
+		text = strings.ReplaceAll(text, "\n", " ")
+		text = strings.ReplaceAll(text, "\r", "")
+		if text != "" {
+			m.settingsExtractorInput += text
+		}
+	}
+	return nil
+}
+
+func (m *Model) toggleSettingsYTMusic() {
+	m.settingsYTMusic = !m.settingsYTMusic
+	state := "desactivado"
+	if m.settingsYTMusic {
+		state = "activado"
+	}
+	m.setInfo("YouTube Music " + state + " · pulsa Guardar y aplicar")
+}
+
+func (m *Model) clearRemoteCache() {
+	if m.remote == nil && m.remoteFactory != nil {
+		m.remote = m.remoteFactory(m.effectiveExtractor())
+	}
+	if m.remote == nil {
+		m.setError(errors.New("YouTube Music: fuente remota no disponible"))
+		return
+	}
+	if err := m.remote.ClearCache(); err != nil {
+		m.setError(err)
+		return
+	}
+	m.remoteArt = make(map[string]string)
+	m.artKey = ""
+	m.setInfo("Caché de YouTube Music limpiada")
+}
+
 func (m *Model) reloadSettingsCatalog() {
 	m.settingsCursor = clampInt(m.settingsCursor, 0, int(settingsCount)-1)
 	m.loadThemeCatalog(true)
@@ -266,6 +411,8 @@ func (m *Model) settingsAdjust(dir int) tea.Cmd {
 		m.cycleSettingTheme(dir)
 	case settingsVolume:
 		m.adjustSettingsVolume(float64(dir) * volumeStep)
+	case settingsYTMusic:
+		m.toggleSettingsYTMusic()
 	}
 	return nil
 }
@@ -278,6 +425,12 @@ func (m *Model) activateSettingsItem() tea.Cmd {
 		m.adjustSettingsVolume(volumeStep)
 	case settingsLibrary:
 		m.beginSettingsLibraryEdit()
+	case settingsYTMusic:
+		m.toggleSettingsYTMusic()
+	case settingsExtractor:
+		m.beginSettingsExtractorEdit()
+	case settingsClearCache:
+		m.clearRemoteCache()
 	case settingsReload:
 		m.reloadSettingsCatalog()
 	case settingsSave:
@@ -291,6 +444,9 @@ func (m *Model) activateSettingsItem() tea.Cmd {
 func (m *Model) handleSettingsKey(msg tea.KeyPressMsg, key string) tea.Cmd {
 	if m.settingsEditingLibrary {
 		return m.handleSettingsLibraryInputKey(msg, key)
+	}
+	if m.settingsEditingExtractor {
+		return m.handleSettingsExtractorInputKey(msg, key)
 	}
 	switch key {
 	case "esc":
@@ -320,7 +476,7 @@ func (m *Model) handleSettingsKey(msg tea.KeyPressMsg, key string) tea.Cmd {
 }
 
 func (m *Model) handleSettingsRowClick(index int) tea.Cmd {
-	if m.settingsEditingLibrary {
+	if m.settingsEditingLibrary || m.settingsEditingExtractor {
 		return nil
 	}
 	if index < 0 || index >= int(settingsCount) {
@@ -334,6 +490,12 @@ func (m *Model) handleSettingsRowClick(index int) tea.Cmd {
 		m.adjustSettingsVolume(volumeStep)
 	case settingsLibrary:
 		m.beginSettingsLibraryEdit()
+	case settingsYTMusic:
+		m.toggleSettingsYTMusic()
+	case settingsExtractor:
+		m.beginSettingsExtractorEdit()
+	case settingsClearCache:
+		m.clearRemoteCache()
 	case settingsReload:
 		m.reloadSettingsCatalog()
 	case settingsSave:
@@ -364,6 +526,15 @@ func (m *Model) saveSettings() tea.Cmd {
 	cfg.LastAlbum = m.SelectedAlbum()
 	cfg.LastTrack = m.SelectedTrackID()
 	cfg.Shuffle = m.Shuffle()
+	cfg.YTMusicEnabled = m.settingsYTMusic
+	extractor := strings.TrimSpace(m.settingsExtractor)
+	if extractor == "" {
+		extractor = config.DefaultYTMusicExtractor
+	}
+	cfg.YTMusicExtractor = extractor
+	if cfg.YTMusicCacheTTLSec <= 0 {
+		cfg.YTMusicCacheTTLSec = config.DefaultYTMusicCacheTTLSec
+	}
 	if libraryInput == "" {
 		cfg.LibraryDir = ""
 	} else if strings.TrimSpace(m.cfg.LibraryDir) == "" && sameLibraryPath(resolvedLib, m.libraryDir) {
@@ -393,11 +564,33 @@ func (m *Model) saveSettings() tea.Cmd {
 	}
 
 	libraryChanged := !sameLibraryPath(resolvedLib, m.libraryDir)
+	previousEnabled := m.cfg.YTMusicEnabled
+	previousExtractor := m.effectiveExtractor()
 	m.cfg = cfg
 	m.settingsTheme = cfg.Theme
 	m.settingsLibrary = cfg.LibraryDir
 	m.settingsLibraryInput = ""
 	m.settingsEditingLibrary = false
+	m.settingsYTMusic = cfg.YTMusicEnabled
+	m.settingsExtractor = cfg.YTMusicExtractor
+	m.settingsExtractorInput = ""
+	m.settingsEditingExtractor = false
+	if m.remoteFactory != nil && (m.remote == nil || m.remote.Extractor() != cfg.YTMusicExtractor) {
+		if cfg.YTMusicEnabled {
+			m.remote = m.remoteFactory(cfg.YTMusicExtractor)
+		} else {
+			// Se conserva la instancia actual; al activar se recreará si cambió
+			// el extractor.
+			if m.remote == nil {
+				m.remote = m.remoteFactory(cfg.YTMusicExtractor)
+			}
+		}
+	}
+	if !cfg.YTMusicEnabled {
+		m.remoteOpen = false
+		m.remoteTyping = false
+		m.remoteLoading = false
+	}
 	m.volume = math.Round(clamp01(cfg.Volume)*100) / 100
 	applyTheme(m.themeForID(cfg.Theme))
 	msg := fmt.Sprintf("Ajustes guardados · tema %s · volumen %d%%",
@@ -405,7 +598,19 @@ func (m *Model) saveSettings() tea.Cmd {
 	if libraryChanged {
 		msg += " · biblioteca actualizada"
 	}
+	if cfg.YTMusicEnabled != previousEnabled {
+		if cfg.YTMusicEnabled {
+			msg += " · YouTube Music activado"
+		} else {
+			msg += " · YouTube Music desactivado"
+		}
+	} else if cfg.YTMusicExtractor != previousExtractor {
+		msg += " · extractor actualizado"
+	}
 	m.setInfo(msg)
+	if cfg.YTMusicEnabled && m.remote == nil {
+		m.setWarning("YouTube Music activado pero la fuente remota no está disponible")
+	}
 
 	var cmds []tea.Cmd
 	if m.player != nil {
@@ -450,7 +655,7 @@ func (m *Model) saveSettings() tea.Cmd {
 	}
 }
 
-func (m *Model) settingsPaneDims(height int) (listH, hintH, warnH int) {
+func (m *Model) settingsPaneDims(width, height int) (listH, hintH, warnH int) {
 	innerH := height - 2
 	if innerH <= 0 {
 		return 0, 0, 0
@@ -458,8 +663,13 @@ func (m *Model) settingsPaneDims(height int) (listH, hintH, warnH int) {
 	if innerH == 1 {
 		return 1, 0, 0
 	}
-	hintH = 1
-	if len(m.themeWarnings) > 0 && innerH >= 4 {
+	guide := m.settingsGuideLines(width)
+	maxHint := maxInt(1, innerH/3)
+	if maxHint > innerH-1 {
+		maxHint = innerH - 1
+	}
+	hintH = minInt(len(guide), maxHint)
+	if len(m.themeWarnings) > 0 && innerH >= hintH+2 {
 		warnH = 1
 	}
 	listH = innerH - hintH - warnH
@@ -537,11 +747,70 @@ func (m *Model) settingsLibraryRow(marker string, width int) string {
 	return rowWithTailField(marker, "Biblioteca", m.settingsLibraryLabel(), suffix, width)
 }
 
+func (m *Model) settingsYTMusicLabel() string {
+	if m.settingsYTMusic {
+		return "Activado"
+	}
+	return "Desactivado"
+}
+
+func (m *Model) settingsExtractorLabel() string {
+	if m.settingsEditingExtractor {
+		return m.settingsExtractorInput + "▏"
+	}
+	if v := strings.TrimSpace(m.settingsExtractor); v != "" {
+		return v
+	}
+	return config.DefaultYTMusicExtractor
+}
+
+func (m *Model) settingsExtractorRow(marker string, width int) string {
+	suffix := " [Enter editar]"
+	if m.settingsEditingExtractor {
+		suffix = " [Enter confirmar · Esc cancelar]"
+	}
+	return rowWithTailField(marker, "Extractor", m.settingsExtractorLabel(), suffix, width)
+}
+
 func (m *Model) settingsHintText() string {
 	if m.settingsEditingLibrary {
 		return settingsEditHint
 	}
+	if m.settingsEditingExtractor {
+		return settingsExtractorEditHint
+	}
 	return settingsHint
+}
+
+// settingsGuideLines devuelve la guía completa de controles que vive al pie
+// de Ajustes: primero los atajos globales/ratón y al final los de Ajustes.
+func (m *Model) settingsGuideLines(width int) []string {
+	if m.settingsEditingLibrary {
+		return []string{settingsEditHint}
+	}
+	if m.settingsEditingExtractor {
+		return []string{settingsExtractorEditHint}
+	}
+	lines := wrapHintSegments(settingsGuideSegments, width)
+	return append(lines, settingsHint)
+}
+
+// visibleGuideLines recorta la guía para que quepa en hintH filas sin perder
+// la ayuda contextual de Ajustes en la última línea.
+func visibleGuideLines(guide []string, hintH int, fallback string) []string {
+	if hintH <= 0 {
+		return nil
+	}
+	if len(guide) <= hintH {
+		return guide
+	}
+	if hintH == 1 {
+		return []string{fallback}
+	}
+	out := make([]string, 0, hintH)
+	out = append(out, guide[:hintH-1]...)
+	out = append(out, guide[len(guide)-1])
+	return out
 }
 
 func (m *Model) settingsRowPlain(index, width int) string {
@@ -561,6 +830,12 @@ func (m *Model) settingsRowPlain(index, width int) string {
 			fmt.Sprintf("%3d%%  [-/+]", pct), width)
 	case settingsLibrary:
 		return m.settingsLibraryRow(marker, width)
+	case settingsYTMusic:
+		return rowWithSuffix(marker, "YouTube Music", "◀ "+m.settingsYTMusicLabel()+" ▶", width)
+	case settingsExtractor:
+		return m.settingsExtractorRow(marker, width)
+	case settingsClearCache:
+		return rowWithSuffix(marker, "Limpiar caché remota", "Enter", width)
 	case settingsReload:
 		return rowWithSuffix(marker, "Recargar addons/", "Enter", width)
 	case settingsSave:
@@ -600,7 +875,8 @@ func (m *Model) renderSettingsPanel(width, height int) []string {
 	}
 	innerH := maxInt(0, height-2)
 	innerW := maxInt(0, width-2)
-	listH, hintH, warnH := m.settingsPaneDims(height)
+	listH, hintH, warnH := m.settingsPaneDims(innerW, height)
+	guide := visibleGuideLines(m.settingsGuideLines(innerW), hintH, m.settingsHintText())
 
 	if listH > 0 {
 		start, end := windowRange(m.settingsCursor, int(settingsCount), listH)
@@ -622,8 +898,12 @@ func (m *Model) renderSettingsPanel(width, height int) []string {
 		content := styleError.Render(clipText(m.settingsWarningLine(), innerW))
 		lines = append(lines, fitWidth(boxMidLine(width, content, border), width))
 	}
-	if hintH > 0 {
-		content := styleHint.Render(clipText(m.settingsHintText(), innerW))
+	for i := 0; i < hintH; i++ {
+		text := ""
+		if i < len(guide) {
+			text = guide[i]
+		}
+		content := styleHint.Render(clipText(text, innerW))
 		lines = append(lines, fitWidth(boxMidLine(width, content, border), width))
 	}
 	for len(lines)-1 < innerH {

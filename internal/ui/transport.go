@@ -97,7 +97,7 @@ func (m *Model) renderTransport(l layout) []string {
 	content := make([]string, 0, maxInt(0, t-2))
 	const originX = 2
 	switch {
-	case t >= 7:
+	case t >= 6:
 		// Una fila en blanco separa los botones de reproducción de los
 		// controles de la fila superior: al estrechar la ventana ambos
 		// grupos se solapan en horizontal y sin este aire parecían pegados.
@@ -106,22 +106,12 @@ func (m *Model) renderTransport(l layout) []string {
 			"",
 			m.transportButtonsRow(avail, originX, l.transportY+3),
 			m.progressRow(avail, m.snap, originX, l.transportY+4),
-			m.hintsRow(avail),
 		)
-	case t >= 6:
+	case t >= 4:
 		content = append(content,
-			m.nowPlayingRow(avail, originX, l.transportY+1),
-			m.transportButtonsRow(avail, originX, l.transportY+2),
-			m.progressRow(avail, m.snap, originX, l.transportY+3),
-			m.hintsRow(avail),
+			m.controlsRow(avail, true, originX, l.transportY+1),
+			m.progressRow(avail, m.snap, originX, l.transportY+2),
 		)
-	case t >= 5:
-		content = append(content, m.controlsRow(avail, false, originX, l.transportY+1))
-		content = append(content, m.progressRow(avail, m.snap, originX, l.transportY+2))
-		content = append(content, m.hintsRow(avail))
-	case t == 4:
-		content = append(content, m.controlsRow(avail, true, originX, l.transportY+1))
-		content = append(content, m.progressRow(avail, m.snap, originX, l.transportY+2))
 	case t == 3:
 		content = append(content, m.compactRow(avail, m.snap, originX, l.transportY+1))
 	}
@@ -216,24 +206,60 @@ func (m *Model) nowPlayingRow(avail int, ox, oy int) string {
 	}
 	shuffleLabel := paddedButtonLabel("Aleatorio: "+shuffleState, 18)
 	shuffleStyled := shuffleStyle.Render(shuffleLabel)
+	repeatState := "OFF"
+	repeatStyle := styleButton
+	if snap.RepeatOne {
+		repeatState = "ON"
+		repeatStyle = styleShuffleOn
+	}
+	repeatLabel := paddedButtonLabel("Bucle: "+repeatState, 13)
+	repeatStyled := repeatStyle.Render(repeatLabel)
 	settingsLabel := paddedButtonLabel("Ajustes", 10)
 	settingsStyled := styleButton.Render(settingsLabel)
 	if m.settingsOpen {
 		settingsStyled = styleButtonActive.Render(settingsLabel)
 	}
+	favLabel := paddedButtonLabel("★", 5)
+	downLabel := paddedButtonLabel("↓", 5)
+	reloadLabel := paddedButtonLabel("↻", 5)
+	favStyled := styleButton.Render(favLabel)
+	downStyled := styleButton.Render(downLabel)
+	reloadStyled := styleButton.Render(reloadLabel)
+	if m.downloading {
+		downStyled = styleButtonActive.Render(downLabel)
+	}
+	if m.reloading {
+		reloadStyled = styleButtonActive.Render(reloadLabel)
+	}
 	queueW := ansi.StringWidth(queueLabel)
 	shuffleW := ansi.StringWidth(shuffleLabel)
+	repeatW := ansi.StringWidth(repeatLabel)
+	favW := ansi.StringWidth(favLabel)
+	downW := ansi.StringWidth(downLabel)
+	reloadW := ansi.StringWidth(reloadLabel)
 	settingsW := ansi.StringWidth(settingsLabel)
 	const gap = 2
+	const actionGap = 1
 	right := queueStyled + strings.Repeat(" ", gap) + shuffleStyled +
+		strings.Repeat(" ", gap) + repeatStyled + strings.Repeat(" ", gap) +
+		favStyled + strings.Repeat(" ", actionGap) +
+		downStyled + strings.Repeat(" ", actionGap) + reloadStyled +
 		strings.Repeat(" ", gap) + settingsStyled
-	rightW := queueW + gap + shuffleW + gap + settingsW
+	rightW := queueW + gap + shuffleW + gap + repeatW + gap + favW + actionGap + downW + actionGap + reloadW + gap + settingsW
 
 	stateStyled := stateBadgeStyle(snap.State).Render(stateBadgeText(snap.State))
 	stateW := ansi.StringWidth(stateStyled)
 	titlePlain := "Sin pista"
 	var titleStyle lipgloss.Style = styleDim
-	if snap.HasTrack {
+	switch {
+	case m.status != "":
+		titlePlain = m.status
+		titleStyle = styleInfo
+		if m.statusErr {
+			titlePlain = "! " + titlePlain
+			titleStyle = styleError
+		}
+	case snap.HasTrack:
 		titlePlain = trackTitle(snap.Track)
 		titleStyle = styleNowTitle
 	}
@@ -245,9 +271,20 @@ func (m *Model) nowPlayingRow(avail int, ox, oy int) string {
 
 	if rightW <= avail {
 		rightStart := avail - rightW
-		m.addHit(hitQueueButton, ox+rightStart, oy, queueW, 1, 0)
-		m.addHit(hitShuffleButton, ox+rightStart+queueW+gap, oy, shuffleW, 1, 0)
-		m.addHit(hitSettingsButton, ox+rightStart+queueW+gap+shuffleW+gap, oy, settingsW, 1, 0)
+		x := rightStart
+		m.addHit(hitQueueButton, ox+x, oy, queueW, 1, 0)
+		x += queueW + gap
+		m.addHit(hitShuffleButton, ox+x, oy, shuffleW, 1, 0)
+		x += shuffleW + gap
+		m.addHit(hitRepeatButton, ox+x, oy, repeatW, 1, 0)
+		x += repeatW + gap
+		m.addHit(hitFavoriteButton, ox+x, oy, favW, 1, 0)
+		x += favW + actionGap
+		m.addHit(hitDownloadButton, ox+x, oy, downW, 1, 0)
+		x += downW + actionGap
+		m.addHit(hitReloadButton, ox+x, oy, reloadW, 1, 0)
+		x += reloadW + gap
+		m.addHit(hitSettingsButton, ox+x, oy, settingsW, 1, 0)
 		gapW := avail - ansi.StringWidth(left) - rightW
 		if gapW < 1 {
 			gapW = 1
@@ -518,35 +555,6 @@ func (m *Model) compactRow(avail int, snap audio.Snapshot, ox, oy int) string {
 		gap = 1
 	}
 	return fitWidth(left+strings.Repeat(" ", gap)+right, avail)
-}
-
-func (m *Model) hintsRow(avail int) string {
-	if avail <= 0 {
-		return ""
-	}
-	if m.status != "" {
-		text := m.status
-		st := styleInfo
-		if m.statusErr {
-			text = "! " + text
-			st = styleError
-		}
-		return fitWidth(st.Render(clipText(text, avail)), avail)
-	}
-	full := "Espacio:play/pausa · Tab:panel · Enter:play · ←/→:±5s · -/+:vol · /:buscar · s:shuffle · q:cola · o:ajustes · ratón:clic/doble clic/rueda · ctrl+c:salir"
-	mid := "Espacio:play/pausa · Tab:panel · Enter:play · /:buscar · s:shuffle · q:cola · o:ajustes · ratón:clic/doble clic/rueda · ctrl+c:salir"
-	short := "Espacio:play · Tab:panel · /:buscar · q:cola · o:ajustes · ratón:clic/rueda · ctrl+c:salir"
-	text := full
-	if ansi.StringWidth(text) > avail {
-		text = mid
-	}
-	if ansi.StringWidth(text) > avail {
-		text = short
-	}
-	if ansi.StringWidth(text) > avail {
-		text = clipText(text, avail)
-	}
-	return fitWidth(styleHint.Render(text), avail)
 }
 
 func renderProgressBar(ratio float64, width int, state audio.State) string {

@@ -29,6 +29,10 @@ func (m *Model) renderMinimal(l layout) string {
 		m.renderMinimalQueue(put, w, h)
 		return strings.Join(lines, "\n")
 	}
+	if m.remoteOpen {
+		m.renderMinimalRemote(put, w, h)
+		return strings.Join(lines, "\n")
+	}
 
 	snap := m.snap
 	title := "Sin pista"
@@ -68,10 +72,6 @@ func (m *Model) renderMinimal(l layout) string {
 
 	if h >= 3 {
 		put(2, m.minimalThirdLine())
-	}
-	if h >= 4 {
-		put(3, styleHint.Render(clipText(
-			"Tab:panel /:buscar Enter:play Espacio:play/pausa q:cola o:ajustes ratón:clic/rueda ctrl+c:salir", w)))
 	}
 	m.addHit(hitPlayPause, 0, 0, w, 1, 0)
 	return strings.Join(lines, "\n")
@@ -114,6 +114,9 @@ func (m *Model) renderMinimalQueue(put func(int, string), w, h int) {
 	}
 	if m.snap.Shuffle {
 		header += " SHUFFLE"
+	}
+	if m.snap.RepeatOne {
+		header += " BUCLE"
 	}
 	put(0, styleTitleFocused.Render(header))
 	if h <= 1 {

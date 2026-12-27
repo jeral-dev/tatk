@@ -14,7 +14,6 @@ import (
 type metadata struct {
 	title       string
 	artist      string
-	lyrics      string
 	trackNumber int
 	artwork     Artwork
 }
@@ -59,7 +58,6 @@ func inspectTrack(ctx context.Context, root, path string, format Format) (Track,
 		Duration:    duration,
 		Size:        info.Size(),
 		TrackNumber: meta.trackNumber,
-		Lyrics:      meta.lyrics,
 		Artwork:     meta.artwork,
 	}, nil
 }
@@ -75,7 +73,6 @@ func readFileMetadata(path string, format Format, size int64) (metadata, time.Du
 	if m, err := tag.ReadFrom(f); err == nil && m != nil {
 		meta.title = strings.TrimSpace(m.Title())
 		meta.artist = strings.TrimSpace(m.Artist())
-		meta.lyrics = strings.TrimSpace(m.Lyrics())
 		if n, _ := m.Track(); n > 0 {
 			meta.trackNumber = n
 		}

@@ -129,39 +129,6 @@ func (m *Model) renderSongsPanel(width, height int) []string {
 	return renderListPanel(width, height, title, focused, search, rows, empty)
 }
 
-func (m *Model) renderLyricsPanel(width, height int) []string {
-	contentW := maxInt(0, width-2)
-	innerH := maxInt(0, height-2)
-
-	track, hasTrack := m.artworkTrack()
-	lyrics := ""
-	if hasTrack {
-		lyrics = track.Lyrics
-		if m.snap.HasTrack {
-			lyrics = m.snap.Track.Lyrics
-		}
-	}
-
-	var content []string
-	if strings.TrimSpace(lyrics) != "" && contentW > 1 && innerH > 0 {
-		wrapped := wrapLyrics(lyrics, contentW-1)
-		for i := 0; i < innerH && i < len(wrapped); i++ {
-			line := strings.TrimRight(wrapped[i], " ")
-			content = append(content, styleLyrics.Render(" "+line))
-		}
-	}
-
-	title := "♫ Lyrics"
-	if hasTrack {
-		title = "♫ Lyrics · " + trackTitle(track)
-	}
-	empty := "sin letra"
-	if !hasTrack {
-		empty = "sin pista"
-	}
-	return renderSimplePanel(width, height, title, false, content, empty)
-}
-
 func (m *Model) renderQueuePanel(width, height int) []string {
 	queue := m.snap.Queue
 	title := "≡ Queue (0)"
@@ -177,6 +144,9 @@ func (m *Model) renderQueuePanel(width, height int) []string {
 	}
 	if m.snap.Shuffle {
 		title += " · Shuffle ON"
+	}
+	if m.snap.RepeatOne {
+		title += " · Bucle ON"
 	}
 
 	contentW := maxInt(0, width-2)

@@ -18,7 +18,6 @@ var (
 	colorYellow   color.Color // ámbar
 	colorGreen    color.Color // verde salvia
 	colorRed      color.Color // rojo apagado
-	colorBlue     color.Color // azul cielo suave
 	colorDim      color.Color
 	colorMuted    color.Color
 	colorText     color.Color
@@ -62,7 +61,6 @@ var (
 	styleError    lipgloss.Style
 	styleInfo     lipgloss.Style
 	styleHint     lipgloss.Style
-	styleLyrics   lipgloss.Style
 
 	styleRowNormal           lipgloss.Style
 	styleRowPlaying          lipgloss.Style
@@ -105,17 +103,17 @@ var (
 )
 
 type themePalette struct {
-	accent, accent2, yellow, green, red, blue string
-	dim, muted, text, selFg, selBg            string
-	barBg, headerBg, border, darkOnAccent     string
-	brandPurple, brandLavender                string
-	menuBg, menuText, menuMuted               string
+	accent, accent2, yellow, green, red   string
+	dim, muted, text, selFg, selBg        string
+	barBg, headerBg, border, darkOnAccent string
+	brandPurple, brandLavender            string
+	menuBg, menuText, menuMuted           string
 }
 
 func defaultThemePalette() themePalette {
 	return themePalette{
 		accent: "111", accent2: "141", yellow: "179",
-		green: "108", red: "167", blue: "110",
+		green: "108", red: "167",
 		dim: "245", muted: "240", text: "252",
 		selFg: "255", selBg: "24", barBg: "236", headerBg: "235",
 		border: "60", darkOnAccent: "16",
@@ -138,7 +136,6 @@ func paletteForTheme(t config.Theme) themePalette {
 	p := defaultThemePalette()
 	p.accent = strings.ToLower(t.Accent)
 	p.accent2 = strings.ToLower(t.Secondary)
-	p.blue = p.accent
 	p.yellow = p.accent
 	p.text = strings.ToLower(t.FG)
 	p.selFg = p.text
@@ -164,7 +161,6 @@ func applyTheme(t config.Theme) {
 	colorYellow = lipgloss.Color(p.yellow)
 	colorGreen = lipgloss.Color(p.green)
 	colorRed = lipgloss.Color(p.red)
-	colorBlue = lipgloss.Color(p.blue)
 	colorDim = lipgloss.Color(p.dim)
 	colorMuted = lipgloss.Color(p.muted)
 	colorText = lipgloss.Color(p.text)
@@ -205,7 +201,6 @@ func applyTheme(t config.Theme) {
 	styleError = lipgloss.NewStyle().Bold(true).Foreground(colorRed)
 	styleInfo = lipgloss.NewStyle().Foreground(colorYellow)
 	styleHint = lipgloss.NewStyle().Foreground(colorMuted)
-	styleLyrics = lipgloss.NewStyle().Foreground(colorBlue)
 
 	styleRowNormal = lipgloss.NewStyle().Foreground(colorText)
 	styleRowPlaying = lipgloss.NewStyle().Bold(true).Foreground(colorGreen)
@@ -328,75 +323,4 @@ func clamp01(v float64) float64 {
 		return 1
 	}
 	return v
-}
-
-// wrapLyrics envuelve letras por palabras respetando saltos de línea.
-func wrapLyrics(text string, width int) []string {
-	if width <= 0 {
-		return nil
-	}
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	text = strings.ReplaceAll(text, "\r", "")
-	var out []string
-	for _, raw := range strings.Split(text, "\n") {
-		out = append(out, wrapLyricLine(raw, width)...)
-	}
-	return out
-}
-
-func wrapLyricLine(line string, width int) []string {
-	if ansi.StringWidth(line) <= width {
-		return []string{line}
-	}
-	words := strings.Fields(line)
-	if len(words) == 0 {
-		return []string{""}
-	}
-	var out []string
-	cur := ""
-	curW := 0
-	flush := func() {
-		if cur != "" {
-			out = append(out, cur)
-			cur = ""
-			curW = 0
-		}
-	}
-	for _, word := range words {
-		ww := ansi.StringWidth(word)
-		if ww > width {
-			flush()
-			rest := word
-			for ansi.StringWidth(rest) > width {
-				part := ansi.Truncate(rest, width, "")
-				pw := ansi.StringWidth(part)
-				if pw <= 0 {
-					break
-				}
-				out = append(out, part)
-				rest = ansi.TruncateLeft(rest, pw, "")
-			}
-			if rest != "" {
-				cur = rest
-				curW = ansi.StringWidth(rest)
-			}
-			continue
-		}
-		if curW > 0 && curW+1+ww > width {
-			flush()
-		}
-		if curW > 0 {
-			cur += " "
-			curW++
-		}
-		cur += word
-		curW += ww
-	}
-	if cur != "" {
-		out = append(out, cur)
-	}
-	if len(out) == 0 {
-		out = append(out, "")
-	}
-	return out
 }

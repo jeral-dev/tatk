@@ -19,20 +19,32 @@ const (
 	DefaultBars       = 16
 	DefaultArtCols    = 32
 	DefaultArtRows    = 16
+
+	DefaultYTMusicExtractor   = "yt-dlp"
+	DefaultYTMusicCacheTTLSec = 900
 )
 
 // Config es el contenido persistido en config.json.
 type Config struct {
-	Volume     float64 `json:"volume"`
-	LastAlbum  string  `json:"last_album"`
-	LastTrack  string  `json:"last_track"`
-	Shuffle    bool    `json:"shuffle"`
-	Theme      string  `json:"theme"`
-	LibraryDir string  `json:"library_dir,omitempty"`
+	Volume             float64 `json:"volume"`
+	LastAlbum          string  `json:"last_album"`
+	LastTrack          string  `json:"last_track"`
+	Shuffle            bool    `json:"shuffle"`
+	RepeatOne          bool    `json:"repeat_one,omitempty"`
+	Theme              string  `json:"theme"`
+	LibraryDir         string  `json:"library_dir,omitempty"`
+	YTMusicEnabled     bool    `json:"yt_music_enabled,omitempty"`
+	YTMusicExtractor   string  `json:"yt_music_extractor,omitempty"`
+	YTMusicCacheTTLSec int     `json:"yt_music_cache_ttl_sec,omitempty"`
 }
 
 func Default() Config {
-	return Config{Volume: DefaultVolume, Theme: DefaultTheme}
+	return Config{
+		Volume:             DefaultVolume,
+		Theme:              DefaultTheme,
+		YTMusicExtractor:   DefaultYTMusicExtractor,
+		YTMusicCacheTTLSec: DefaultYTMusicCacheTTLSec,
+	}
 }
 
 // LibraryDir resuelve <Música>\Takt y crea la carpeta si no existe.
@@ -51,6 +63,15 @@ func LibraryDir() (string, error) {
 // DefaultLibraryDir mantiene el nombre de la Fase 1; crea la carpeta.
 func DefaultLibraryDir() (string, error) {
 	return LibraryDir()
+}
+
+// DownloadsDir resuelve <Música>\Downloads sin crearla.
+func DownloadsDir() (string, error) {
+	music, err := MusicDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(music, "Downloads"), nil
 }
 
 // ResolveLibraryDir resuelve la carpeta de biblioteca configurada por el
@@ -191,6 +212,13 @@ func normalize(cfg Config) Config {
 	cfg.LibraryDir = strings.TrimSpace(cfg.LibraryDir)
 	if cfg.LibraryDir != "" {
 		cfg.LibraryDir = filepath.Clean(strings.Trim(cfg.LibraryDir, `"`))
+	}
+	cfg.YTMusicExtractor = strings.TrimSpace(cfg.YTMusicExtractor)
+	if cfg.YTMusicExtractor == "" {
+		cfg.YTMusicExtractor = DefaultYTMusicExtractor
+	}
+	if cfg.YTMusicCacheTTLSec <= 0 {
+		cfg.YTMusicCacheTTLSec = DefaultYTMusicCacheTTLSec
 	}
 	return cfg
 }
