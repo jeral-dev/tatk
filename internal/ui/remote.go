@@ -24,9 +24,10 @@ type RemoteService interface {
 	Extractor() string
 }
 
-// RemoteFactory crea una fuente remota nueva al cambiar el extractor desde
-// Ajustes. main la usa para reconstruir YouTube Music sin acoplar la UI.
-type RemoteFactory func(extractor string) RemoteService
+// RemoteFactory crea una fuente remota nueva al cambiar el extractor o la
+// ubicación de ffmpeg desde Ajustes. main la usa para reconstruir YouTube
+// Music sin acoplar la UI.
+type RemoteFactory func(extractor, ffmpegPath string) RemoteService
 
 const (
 	remoteSearchTimeout  = 15 * time.Second
@@ -481,7 +482,7 @@ func remoteErrorText(err error) string {
 		return "acceso denegado (HTTP 403): el stream rechazó la petición; revisa el extractor o vuelve a resolver"
 	case errors.Is(err, audio.ErrStreamUnsupported), errors.Is(err, source.ErrUnsupported):
 		if missingFFmpegError(lower) {
-			return "falta ffmpeg: instálalo en PATH para WebM/M4A/AAC/Opus/HLS o usa un extractor que entregue MP3/OGG/FLAC"
+			return "falta ffmpeg: instálalo en PATH o en %LocalAppData%\\Takt\\bin, o ajusta su ubicación en Ajustes, para WebM/M4A/AAC/Opus/HLS; o usa un extractor que entregue MP3/OGG/FLAC"
 		}
 		return "stream no soportado: el extractor solo entregó WebM/M4A/HLS; usa MP3/OGG/FLAC"
 	case strings.Contains(lower, "caducad") || strings.Contains(lower, "expir"):

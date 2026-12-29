@@ -52,6 +52,9 @@ type Deps struct {
 	// extractor desde Ajustes.
 	Remote        RemoteService
 	RemoteFactory RemoteFactory
+	// Presence publica la actividad opcional de Discord Rich Presence. Si es
+	// nil la UI funciona igual y simplemente no envía actividad.
+	Presence PresenceClient
 }
 
 type tickMsg time.Time
@@ -105,33 +108,51 @@ type Model struct {
 	queueOpen    bool
 	queueCursor  int
 
-	settingsOpen             bool
-	settingsCursor           int
-	settingsTheme            string
-	settingsVolume           float64
-	settingsLibrary          string
-	settingsLibraryInput     string
-	settingsEditingLibrary   bool
-	settingsYTMusic          bool
-	settingsExtractor        string
-	settingsExtractorInput   string
-	settingsEditingExtractor bool
-	themes                   []config.Theme
-	themeWarnings            []string
+	settingsOpen              bool
+	settingsCursor            int
+	settingsTheme             string
+	settingsVolume            float64
+	settingsLibrary           string
+	settingsLibraryInput      string
+	settingsEditingLibrary    bool
+	settingsYTMusic           bool
+	settingsExtractor         string
+	settingsExtractorInput    string
+	settingsEditingExtractor  bool
+	settingsExtractorResolved string
+	settingsFFmpeg            string
+	settingsFFmpegInput       string
+	settingsEditingFFmpeg     bool
+	settingsFFmpegResolved    string
+	settingsDiscord           bool
+	settingsDiscordSession    bool
+	themes                    []config.Theme
+	themeWarnings             []string
 
-	remote          RemoteService
-	remoteFactory   RemoteFactory
-	remoteOpen      bool
-	remoteTyping    bool
-	remoteQuery     string
-	remoteResults   []source.TrackRef
-	remoteCursor    int
-	remoteLoading   bool
-	remoteErr       error
-	remoteResolving bool
-	remoteFavView   bool
-	remoteFavCursor int
-	remoteArt       map[string]string
+	presence         PresenceClient
+	presenceActive   bool
+	presenceSig      string
+	presenceTrackKey string
+	presenceStartMs  int64
+	presenceEndMs    int64
+	presencePos      time.Duration
+	presenceAt       time.Time
+	presenceRefs     map[string]source.TrackRef
+
+	remote           RemoteService
+	remoteFactory    RemoteFactory
+	remoteFFmpegPath string
+	remoteOpen       bool
+	remoteTyping     bool
+	remoteQuery      string
+	remoteResults    []source.TrackRef
+	remoteCursor     int
+	remoteLoading    bool
+	remoteErr        error
+	remoteResolving  bool
+	remoteFavView    bool
+	remoteFavCursor  int
+	remoteArt        map[string]string
 
 	snap        audio.Snapshot
 	volume      float64
@@ -182,9 +203,14 @@ func NewModel(deps Deps) *Model {
 		settingsLibrary:   cfg.LibraryDir,
 		settingsYTMusic:   cfg.YTMusicEnabled,
 		settingsExtractor: cfg.YTMusicExtractor,
+		settingsFFmpeg:    cfg.FFmpegPath,
+		settingsDiscord:   cfg.DiscordRPCEnabled,
 		remote:            deps.Remote,
 		remoteFactory:     deps.RemoteFactory,
+		remoteFFmpegPath:  cfg.FFmpegPath,
 		remoteArt:         make(map[string]string),
+		presence:          deps.Presence,
+		presenceRefs:      make(map[string]source.TrackRef),
 	}
 	if len(m.favorites) == 0 && m.favoritesPath != "" {
 		if loaded, err := config.LoadFavoritesFile(m.favoritesPath); err == nil {
@@ -195,13 +221,17 @@ func NewModel(deps Deps) *Model {
 		m.settingsExtractor = m.effectiveExtractor()
 	}
 	if m.cfg.YTMusicEnabled && m.remote == nil && m.remoteFactory != nil {
-		m.remote = m.remoteFactory(m.effectiveExtractor())
+		m.remote = m.remoteFactory(m.effectiveExtractor(), cfg.FFmpegPath)
+		m.remoteFFmpegPath = cfg.FFmpegPath
 	}
 	if m.player != nil {
 		m.snap = m.player.Snapshot()
 		m.errCh = m.player.Errors()
 	}
 	m.loadThemeCatalog(false)
+	if m.presence != nil {
+		m.presence.SetEnabled(cfg.DiscordRPCEnabled)
+	}
 	return m
 }
 
@@ -268,6 +298,25 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.Button == tea.MouseLeft {
 			if z, ok := m.hitAt(msg.X, msg.Y); ok {
+				if z.kind == hitSettingsButton {
+					if m.settingsOpen {
+						m.closeSettingsExtended()
+					} else {
+						m.openSettingsExtended()
+					}
+					return m, nil
+				}
+				if m.settingsOpen && z.kind == hitSettingsRow {
+					switch z.index {
+					case int(settingsSave):
+						m.settingsCursor = int(settingsSave)
+						return m, m.saveSettingsExtended()
+					case int(settingsClose):
+						m.settingsCursor = int(settingsClose)
+						m.closeSettingsExtended()
+						return m, nil
+					}
+				}
 				extra := z.kind >= hitExtraBase || (m.remoteOpen && m.remoteFavView && z.kind == hitRemoteRow)
 				if extra {
 					if cmd, handled := m.handleExtraMouseClick(z); handled {
@@ -279,6 +328,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.handleMouseClick(msg)
 	case tea.MouseWheelMsg:
 		if m.menuOpen {
+			return m, nil
+		}
+		if m.settingsOpen {
+			if !m.settingsEditingLibrary && !m.settingsEditingExtractor && !m.settingsEditingFFmpeg {
+				dir := 0
+				switch msg.Button {
+				case tea.MouseWheelUp:
+					dir = -1
+				case tea.MouseWheelDown:
+					dir = 1
+				}
+				if dir != 0 {
+					m.moveSettingsCursorExtended(dir)
+				}
+			}
 			return m, nil
 		}
 		if m.remoteOpen && m.remoteFavView && !m.remoteTyping {
@@ -330,6 +394,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.onRemoteSearch(msg)
 		return m, nil
 	case remoteResolveMsg:
+		m.rememberRemoteRefs(msg)
 		return m, m.onRemoteResolve(msg)
 	case remoteArtMsg:
 		m.onRemoteArt(msg)
@@ -354,6 +419,7 @@ func (m *Model) onTick(now time.Time) {
 	}
 	m.clampCursors()
 	m.ensureArtwork()
+	m.syncPresence(now)
 }
 
 func (m *Model) drainErrors() {
@@ -724,6 +790,12 @@ func (m *Model) YTMusicEnabled() bool {
 // YTMusicExtractor devuelve el comando extractor configurado para YouTube Music.
 func (m *Model) YTMusicExtractor() string {
 	return m.effectiveExtractor()
+}
+
+// FFmpegPath devuelve la ruta o comando de ffmpeg configurado (vacío =
+// detección automática) para que main la persista al salir.
+func (m *Model) FFmpegPath() string {
+	return m.cfg.FFmpegPath
 }
 
 // Favorites devuelve una copia de las canciones favoritas para persistirlas.

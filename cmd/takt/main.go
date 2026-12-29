@@ -12,6 +12,7 @@ import (
 	"github.com/jeral-dev/takt/internal/artwork"
 	"github.com/jeral-dev/takt/internal/audio"
 	"github.com/jeral-dev/takt/internal/config"
+	"github.com/jeral-dev/takt/internal/discordrpc"
 	"github.com/jeral-dev/takt/internal/library"
 	"github.com/jeral-dev/takt/internal/source/ytmusic"
 	"github.com/jeral-dev/takt/internal/ui"
@@ -52,15 +53,19 @@ func run() error {
 		}
 	}()
 
-	remoteFactory := ui.RemoteFactory(func(extractor string) ui.RemoteService {
+	presence := discordrpc.New(discordrpc.Options{})
+	defer func() { _ = presence.Close() }()
+
+	remoteFactory := ui.RemoteFactory(func(extractor, ffmpegPath string) ui.RemoteService {
 		return ytmusic.New(ytmusic.Options{
 			Extractor:   extractor,
+			FFmpegPath:  ffmpegPath,
 			CacheTTLSec: cfg.YTMusicCacheTTLSec,
 		})
 	})
 	var remote ui.RemoteService
 	if cfg.YTMusicEnabled {
-		remote = remoteFactory(cfg.YTMusicExtractor)
+		remote = remoteFactory(cfg.YTMusicExtractor, cfg.FFmpegPath)
 	}
 
 	favoritesPath, favErr := config.FavoritesPath()
@@ -109,6 +114,7 @@ func run() error {
 		FavoritesPath:  favoritesPath,
 		Remote:         remote,
 		RemoteFactory:  remoteFactory,
+		Presence:       presence,
 	})
 
 	final, runErr := tea.NewProgram(model).Run()
@@ -122,6 +128,8 @@ func run() error {
 		cfg.LibraryDir = finalModel.LibraryDir()
 		cfg.YTMusicEnabled = finalModel.YTMusicEnabled()
 		cfg.YTMusicExtractor = finalModel.YTMusicExtractor()
+		cfg.FFmpegPath = finalModel.FFmpegPath()
+		cfg.DiscordRPCEnabled = finalModel.DiscordRPCEnabled()
 		if saveErr := config.Save(cfg); saveErr != nil {
 			fmt.Fprintln(os.Stderr, "takt: aviso:", saveErr)
 		}

@@ -21,6 +21,7 @@ import (
 	"github.com/gopxl/beep/v2/vorbis"
 	"github.com/gopxl/beep/v2/wav"
 
+	"github.com/jeral-dev/takt/internal/binaries"
 	"github.com/jeral-dev/takt/internal/source"
 )
 
@@ -66,9 +67,17 @@ func (d *tempFileDecoder) Close() error {
 }
 
 var (
-	lookPathFFmpeg    = exec.LookPath
-	lookPathExtractor = exec.LookPath
-	runFFmpeg         = func(ctx context.Context, binary string, args ...string) ([]byte, error) {
+	// lookPathFFmpeg/lookPathExtractor se conservan como puntos de inyección
+	// para tests; por defecto delegan en el resolver central de binarios.
+	lookPathFFmpeg    = func(file string) (string, error) { return binaries.ResolveBinary(file, "") }
+	lookPathExtractor = func(file string) (string, error) { return binaries.ResolveBinary("yt-dlp", file) }
+	resolveFFmpegPath = func(configured string) (string, error) {
+		if strings.TrimSpace(configured) != "" {
+			return binaries.ResolveBinary("ffmpeg", configured)
+		}
+		return lookPathFFmpeg("ffmpeg")
+	}
+	runFFmpeg = func(ctx context.Context, binary string, args ...string) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, binary, args...)
 		cmd.WaitDelay = 2 * time.Second
 		return cmd.CombinedOutput()
@@ -80,8 +89,7 @@ var (
 // para convertir a WAV/PCM sin descargar la URL directa que devolvió 403.
 // Ambos procesos se cancelan con ctx y WaitDelay evita bloqueos al esperarlos.
 func runFFmpegPipeProcess(ctx context.Context, extractorBin, target, ffmpegBin string, args ...string) ([]byte, []byte, error, error) {
-	ext := exec.CommandContext(ctx, extractorBin,
-		"--no-warnings", "-f", extractorPipeFormat, "-o", "-", target)
+	ext := exec.CommandContext(ctx, extractorBin, extractorPipeArgs(target, ffmpegBin)...)
 	ext.WaitDelay = 2 * time.Second
 	stdout, err := ext.StdoutPipe()
 	if err != nil {
@@ -325,10 +333,10 @@ func decodeWithFFmpeg(ctx context.Context, info source.StreamInfo, extraTemp str
 			_ = os.Remove(extraTemp)
 		}
 	}
-	binary, err := lookPathFFmpeg("ffmpeg")
+	binary, err := resolveFFmpegPath(info.FFmpegPath)
 	if err != nil {
 		removeExtra()
-		return nil, beep.Format{}, fmt.Errorf("%w: %s requiere ffmpeg para convertir a WAV/PCM y no se encontró en PATH (instálalo o usa un extractor que entregue MP3/OGG/FLAC)", ErrStreamUnsupported, detectUnsupportedLabel(info))
+		return nil, beep.Format{}, ffmpegMissingError(info)
 	}
 	out, err := os.CreateTemp("", "takt-ffmpeg-*.wav")
 	if err != nil {
@@ -349,6 +357,9 @@ func decodeWithFFmpeg(ctx context.Context, info source.StreamInfo, extraTemp str
 		if ctx != nil && ctx.Err() != nil {
 			return nil, beep.Format{}, fmt.Errorf("%w: conversión con ffmpeg cancelada: %v", ErrStreamUnavailable, ctx.Err())
 		}
+		if binaries.IsNotFound(err) {
+			return nil, beep.Format{}, ffmpegMissingError(info)
+		}
 		if looksLikeForbiddenOutput(output) && hasExtractorFallback(info) {
 			decoded, format, fallbackErr := decodeWithExtractorPipe(ctx, info)
 			if fallbackErr == nil {
@@ -364,6 +375,18 @@ func decodeWithFFmpeg(ctx context.Context, info source.StreamInfo, extraTemp str
 	}
 
 	return openWAVDecoder(outName, cleanup, "WAV temporal de ffmpeg", "ffmpeg")
+}
+
+func ffmpegMissingError(info source.StreamInfo) error {
+	return fmt.Errorf("%w: %s requiere ffmpeg para convertir a WAV/PCM y no se encontró en PATH ni en la ruta configurada (ruta inválida o archivo ausente; instálalo, colócalo en %%LocalAppData%%\\Takt\\bin o ajusta su ubicación en Ajustes; también puedes usar un extractor que entregue MP3/OGG/FLAC)", ErrStreamUnsupported, detectUnsupportedLabel(info))
+}
+
+func extractorPipeArgs(target, ffmpegBin string) []string {
+	args := []string{"--no-warnings"}
+	if loc := strings.TrimSpace(ffmpegBin); loc != "" {
+		args = append(args, "--ffmpeg-location", loc)
+	}
+	return append(args, "-f", extractorPipeFormat, "-o", "-", target)
 }
 
 func openWAVDecoder(outName string, cleanup func(), tempLabel, producer string) (beep.StreamSeekCloser, beep.Format, error) {
@@ -417,13 +440,13 @@ func decodeWithExtractorPipe(ctx context.Context, info source.StreamInfo) (beep.
 	if extractor == "" {
 		extractor = defaultExtractor
 	}
-	ffmpegBin, err := lookPathFFmpeg("ffmpeg")
+	ffmpegBin, err := resolveFFmpegPath(info.FFmpegPath)
 	if err != nil {
-		return nil, beep.Format{}, fmt.Errorf("%w: el respaldo tras HTTP 403 requiere ffmpeg para convertir a WAV/PCM y no se encontró en PATH", ErrStreamUnsupported)
+		return nil, beep.Format{}, fmt.Errorf("%w: el respaldo tras HTTP 403 requiere ffmpeg para convertir a WAV/PCM y no se encontró en PATH ni en la ruta configurada (ruta inválida o archivo ausente)", ErrStreamUnsupported)
 	}
 	extractorBin, err := lookPathExtractor(extractor)
 	if err != nil {
-		return nil, beep.Format{}, fmt.Errorf("%w: el respaldo tras HTTP 403 requiere el extractor %q y no se encontró en PATH", ErrStreamUnsupported, extractor)
+		return nil, beep.Format{}, fmt.Errorf("%w: el respaldo tras HTTP 403 requiere el extractor %q y no se encontró en PATH ni en la ruta configurada (ruta inválida o archivo ausente)", ErrStreamUnsupported, extractor)
 	}
 	out, err := os.CreateTemp("", "takt-pipe-*.wav")
 	if err != nil {
@@ -433,10 +456,18 @@ func decodeWithExtractorPipe(ctx context.Context, info source.StreamInfo) (beep.
 	_ = out.Close()
 	cleanup := func() { _ = os.Remove(outName) }
 
-	ffmpegOutput, extractorOutput, ffmpegErr, _ := runFFmpegPipe(ctx, extractorBin, target, ffmpegBin, ffmpegPipeArgs(outName)...)
+	ffmpegOutput, extractorOutput, ffmpegErr, extractorErr := runFFmpegPipe(ctx, extractorBin, target, ffmpegBin, ffmpegPipeArgs(outName)...)
 	if ctx.Err() != nil {
 		cleanup()
 		return nil, beep.Format{}, fmt.Errorf("%w: tubería %s -> ffmpeg cancelada: %w", ErrStreamUnavailable, extractor, ctx.Err())
+	}
+	if extractorErr != nil && binaries.IsNotFound(extractorErr) {
+		cleanup()
+		return nil, beep.Format{}, fmt.Errorf("%w: el respaldo tras HTTP 403 requiere el extractor %q y no se encontró en PATH ni en la ruta configurada (ruta inválida o archivo ausente)", ErrStreamUnsupported, extractor)
+	}
+	if ffmpegErr != nil && binaries.IsNotFound(ffmpegErr) {
+		cleanup()
+		return nil, beep.Format{}, fmt.Errorf("%w: el respaldo tras HTTP 403 requiere ffmpeg para convertir a WAV/PCM y no se encontró en PATH ni en la ruta configurada (ruta inválida o archivo ausente)", ErrStreamUnsupported)
 	}
 	if ffmpegErr != nil {
 		cleanup()

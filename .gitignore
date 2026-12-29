@@ -24,6 +24,7 @@ docs/CONTEXT.md
 tmp/
 .cache/
 .gocache/
+installer/build/
 addons/*.tmp
 
 # Editores / IDEs

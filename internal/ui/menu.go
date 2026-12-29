@@ -8,7 +8,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-const appVersion = "1.0.0"
+const appVersion = "1.0.1"
 
 // Logo ASCII de TAKT: letras grandes en bloque para la portada del menú.
 var menuLogoLines = []string{

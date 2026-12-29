@@ -28,6 +28,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jeral-dev/takt/internal/binaries"
 	"github.com/jeral-dev/takt/internal/source"
 )
 
@@ -50,6 +51,7 @@ type Runner func(ctx context.Context, name string, args ...string) ([]byte, erro
 // Options configura la fuente de YouTube Music.
 type Options struct {
 	Extractor        string
+	FFmpegPath       string
 	CacheTTLSec      int
 	CacheDir         string
 	HTTPClient       *http.Client
@@ -76,19 +78,23 @@ type streamCacheEntry struct {
 
 // Source implementa source.Source para YouTube Music.
 type Source struct {
-	extractor      string
-	ttl            time.Duration
-	cacheDir       string
-	httpClient     *http.Client
-	runner         Runner
-	downloadRunner Runner
-	ffmpegRunner   Runner
-	now            func() time.Time
-	searchTimeout  time.Duration
-	resolveTimeout time.Duration
-	maxArtworkSize int64
-	maxArtworkFile int
-	defaultLimit   int
+	extractor              string
+	ffmpegPath             string
+	runner                 Runner
+	downloadRunner         Runner
+	ffmpegRunner           Runner
+	runnerInjected         bool
+	downloadRunnerInjected bool
+	ffmpegRunnerInjected   bool
+	ttl                    time.Duration
+	cacheDir               string
+	httpClient             *http.Client
+	now                    func() time.Time
+	searchTimeout          time.Duration
+	resolveTimeout         time.Duration
+	maxArtworkSize         int64
+	maxArtworkFile         int
+	defaultLimit           int
 
 	mu          sync.Mutex
 	searchCache map[string]searchCacheEntry
@@ -122,14 +128,17 @@ func New(opts Options) *Source {
 	if client == nil {
 		client = &http.Client{Timeout: defaultHTTPTimeout}
 	}
+	runnerInjected := opts.Runner != nil
 	runner := opts.Runner
 	if runner == nil {
 		runner = runCommand
 	}
+	downloadRunnerInjected := opts.DownloadRunner != nil || runnerInjected
 	downloadRunner := opts.DownloadRunner
 	if downloadRunner == nil {
 		downloadRunner = runner
 	}
+	ffmpegRunnerInjected := opts.FFmpegRunner != nil
 	ffmpegRunner := opts.FFmpegRunner
 	if ffmpegRunner == nil {
 		ffmpegRunner = runCommand
@@ -162,22 +171,54 @@ func New(opts Options) *Source {
 		limit = maxSearchResults
 	}
 	return &Source{
-		extractor:      extractor,
-		ttl:            time.Duration(ttlSec) * time.Second,
-		cacheDir:       cacheDir,
-		httpClient:     client,
-		runner:         runner,
-		downloadRunner: downloadRunner,
-		ffmpegRunner:   ffmpegRunner,
-		now:            nowFn,
-		searchTimeout:  searchTimeout,
-		resolveTimeout: resolveTimeout,
-		maxArtworkSize: maxArt,
-		maxArtworkFile: maxArtFiles,
-		defaultLimit:   limit,
-		searchCache:    make(map[string]searchCacheEntry),
-		streamCache:    make(map[string]streamCacheEntry),
+		extractor:              extractor,
+		ffmpegPath:             strings.TrimSpace(opts.FFmpegPath),
+		ttl:                    time.Duration(ttlSec) * time.Second,
+		cacheDir:               cacheDir,
+		httpClient:             client,
+		runner:                 runner,
+		downloadRunner:         downloadRunner,
+		ffmpegRunner:           ffmpegRunner,
+		runnerInjected:         runnerInjected,
+		downloadRunnerInjected: downloadRunnerInjected,
+		ffmpegRunnerInjected:   ffmpegRunnerInjected,
+		now:                    nowFn,
+		searchTimeout:          searchTimeout,
+		resolveTimeout:         resolveTimeout,
+		maxArtworkSize:         maxArt,
+		maxArtworkFile:         maxArtFiles,
+		defaultLimit:           limit,
+		searchCache:            make(map[string]searchCacheEntry),
+		streamCache:            make(map[string]streamCacheEntry),
 	}
+}
+
+// extractorCommand resuelve el binario del extractor cuando no hay un Runner
+// inyectado por tests. Si el extractor configurado es una ruta existente se usa
+// tal cual.
+func (s *Source) extractorCommand(injected bool) (string, error) {
+	configured := strings.TrimSpace(s.extractor)
+	if injected && !isExistingFile(configured) {
+		return configured, nil
+	}
+	return binaries.ResolveBinary("yt-dlp", configured)
+}
+
+func (s *Source) ffmpegCommand() (string, error) {
+	configured := strings.TrimSpace(s.ffmpegPath)
+	if s.ffmpegRunnerInjected && configured == "" {
+		return "ffmpeg", nil
+	}
+	return binaries.ResolveBinary("ffmpeg", configured)
+}
+
+func isExistingFile(path string) bool {
+	path = strings.TrimSpace(strings.Trim(path, `"`))
+	if path == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }
 
 func runCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -304,9 +345,14 @@ func (s *Source) Search(ctx context.Context, query source.SearchQuery) (source.S
 		"--no-warnings",
 		"--skip-download",
 		"--playlist-end", strconv.Itoa(limit),
-		"ytsearch" + strconv.Itoa(limit) + ":" + searchText,
 	}
-	out, err := s.runner(ctx, s.extractor, args...)
+	args = appendFFmpegLocationArgs(args, s.ffmpegLocation())
+	args = append(args, "ytsearch"+strconv.Itoa(limit)+":"+searchText)
+	extractorBin, err := s.extractorCommand(s.runnerInjected)
+	if err != nil {
+		return source.SearchResult{}, extractorError("búsqueda", s.extractor, err)
+	}
+	out, err := s.runner(ctx, extractorBin, args...)
 	if err != nil {
 		return source.SearchResult{}, extractorError("búsqueda", s.extractor, err)
 	}
@@ -444,11 +490,16 @@ func (s *Source) Resolve(ctx context.Context, ref source.TrackRef) (source.Strea
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.resolveTimeout)
 	defer cancel()
-	out, err := s.runner(ctx, s.extractor, resolveArgs(target, false)...)
+	extractorBin, err := s.extractorCommand(s.runnerInjected)
+	if err != nil {
+		return source.StreamInfo{}, extractorError("resolución de stream", s.extractor, err)
+	}
+	ffmpegLocation := s.ffmpegLocation()
+	out, err := s.runner(ctx, extractorBin, resolveArgs(target, false, ffmpegLocation)...)
 	if err != nil && ctx.Err() == nil && isForbiddenExtractorError(err, out) {
 		// Reintento con un player_client alternativo antes de caer a la
 		// tubería extractor -> ffmpeg del reproductor.
-		out, err = s.runner(ctx, s.extractor, resolveArgs(target, true)...)
+		out, err = s.runner(ctx, extractorBin, resolveArgs(target, true, ffmpegLocation)...)
 	}
 	if err != nil {
 		return source.StreamInfo{}, extractorError("resolución de stream", s.extractor, err)
@@ -478,6 +529,7 @@ func (s *Source) Resolve(ctx context.Context, ref source.TrackRef) (source.Strea
 		Headers:     mergeHeaders(raw.HTTPHeaders, selected.format.HTTPHeaders),
 		FallbackURL: target,
 		Extractor:   s.extractor,
+		FFmpegPath:  s.ffmpegPath,
 	}
 	s.mu.Lock()
 	s.streamCache[id] = streamCacheEntry{ExpiresAt: now.Add(ttl), Info: cloneStreamInfo(info)}
@@ -485,7 +537,7 @@ func (s *Source) Resolve(ctx context.Context, ref source.TrackRef) (source.Strea
 	return info, nil
 }
 
-func resolveArgs(target string, alternateClient bool) []string {
+func resolveArgs(target string, alternateClient bool, ffmpegLocation ...string) []string {
 	args := []string{
 		"--no-warnings",
 		"--skip-download",
@@ -495,7 +547,26 @@ func resolveArgs(target string, alternateClient bool) []string {
 	if alternateClient {
 		args = append(args, "--extractor-args", alternatePlayerClient)
 	}
+	if len(ffmpegLocation) > 0 {
+		args = appendFFmpegLocationArgs(args, ffmpegLocation[0])
+	}
 	return append(args, target)
+}
+
+func (s *Source) ffmpegLocation() string {
+	path, err := s.ffmpegCommand()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(path)
+}
+
+func appendFFmpegLocationArgs(args []string, location string) []string {
+	location = strings.TrimSpace(location)
+	if location == "" {
+		return args
+	}
+	return append(args, "--ffmpeg-location", location)
 }
 
 func isForbiddenExtractorError(err error, output []byte) bool {
@@ -796,15 +867,13 @@ func mergeHeaders(base, override map[string]string) map[string]string {
 
 func extractorError(action, extractor string, err error) error {
 	detail := strings.TrimSpace(err.Error())
-	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) ||
-		strings.Contains(strings.ToLower(detail), "executable file not found") ||
-		strings.Contains(strings.ToLower(detail), "cannot find the file") {
-		return fmt.Errorf("%w: %s: extractor %q no encontrado; instálalo o configura su ruta en Ajustes", source.ErrUnavailable, action, extractor)
+	if binaries.IsNotFound(err) {
+		return fmt.Errorf("%w: %s: extractor %q no encontrado o ruta inválida; instálalo o configura su ruta en Ajustes", source.ErrUnavailable, action, extractor)
 	}
 	if detail == "" {
 		detail = "error desconocido"
 	}
-	return fmt.Errorf("%w: %s con extractor %q: %s", source.ErrUnavailable, action, extractor, detail)
+	return fmt.Errorf("%w: %s con extractor %q: falló la ejecución del proceso: %s", source.ErrUnavailable, action, extractor, detail)
 }
 
 func cloneHeaders(in map[string]string) map[string]string {

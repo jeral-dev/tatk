@@ -22,7 +22,7 @@ func (m *Model) renderMinimal(l layout) string {
 		lines[row] = fitWidth(s, w)
 	}
 	if m.settingsOpen {
-		m.renderMinimalSettings(put, w, h)
+		m.renderMinimalSettingsExtended(put, w, h)
 		return strings.Join(lines, "\n")
 	}
 	if m.queueOpen {

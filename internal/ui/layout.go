@@ -183,7 +183,7 @@ func (m *Model) renderScreen() string {
 	if m.settingsOpen {
 		settingsRect := rect{x: 0, y: 0, w: l.width, h: l.transportY}
 		m.registerPanelHit(hitSettingsPanel, settingsRect)
-		lines := m.renderSettingsPanel(l.width, l.transportY)
+		lines := m.renderSettingsPanelExtended(l.width, l.transportY)
 		placeBlock(screen, 0, 0, l.width, l.width, lines)
 	} else if m.queueOpen {
 		queueRect := rect{x: 0, y: 0, w: l.width, h: l.transportY}

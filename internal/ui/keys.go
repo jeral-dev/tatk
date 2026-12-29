@@ -19,7 +19,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		return tea.Quit
 	}
 	if m.settingsOpen {
-		return m.handleSettingsKey(msg, key)
+		return m.handleSettingsKeyExtended(msg, key)
 	}
 	if m.queueOpen {
 		return m.handleQueueKey(key)
@@ -83,7 +83,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "q":
 		m.openQueue()
 	case "o":
-		m.openSettings()
+		m.openSettingsExtended()
 	}
 	return nil
 }
