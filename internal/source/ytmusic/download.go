@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/jeral-dev/takt/internal/binaries"
 	"github.com/jeral-dev/takt/internal/source"
 )
 
@@ -52,14 +53,19 @@ func (s *Source) Download(ctx context.Context, ref source.TrackRef, destDir stri
 	if runner == nil {
 		runner = runCommand
 	}
+	extractorBin, err := s.extractorCommand(s.downloadRunnerInjected)
+	if err != nil {
+		return "", extractorError("descarga", s.extractor, err)
+	}
 	args := []string{
 		"--no-warnings",
 		"--no-playlist",
 		"-f", "bestaudio/best",
 		"-o", template,
-		target,
 	}
-	output, err := runner(ctx, s.extractor, args...)
+	args = appendFFmpegLocationArgs(args, s.ffmpegLocation())
+	args = append(args, target)
+	output, err := runner(ctx, extractorBin, args...)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("%w: descarga cancelada: %v", source.ErrUnavailable, ctx.Err())
@@ -76,22 +82,29 @@ func (s *Source) Download(ctx context.Context, ref source.TrackRef, destDir stri
 	if ffmpeg == nil {
 		ffmpeg = runCommand
 	}
+	ffmpegBin, err := s.ffmpegCommand()
+	if err != nil {
+		return "", ffmpegMissingError()
+	}
 	ffArgs := []string{
 		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
 		"-i", input,
 		"-vn", "-codec:a", "libmp3lame", "-q:a", "2",
 		finalPath,
 	}
-	ffOutput, err := ffmpeg(ctx, "ffmpeg", ffArgs...)
+	ffOutput, err := ffmpeg(ctx, ffmpegBin, ffArgs...)
 	if err != nil {
 		_ = os.Remove(finalPath)
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("%w: descarga con ffmpeg cancelada: %v", source.ErrUnavailable, ctx.Err())
 		}
-		if detail := summarizeDownloadOutput(ffOutput); detail != "" {
-			return "", fmt.Errorf("%w: ffmpeg no pudo convertir la descarga: %v (%s)", source.ErrUnavailable, err, detail)
+		if binaries.IsNotFound(err) {
+			return "", ffmpegMissingError()
 		}
-		return "", fmt.Errorf("%w: ffmpeg no pudo convertir la descarga: %v", source.ErrUnavailable, err)
+		if detail := summarizeDownloadOutput(ffOutput); detail != "" {
+			return "", fmt.Errorf("%w: falló la ejecución de ffmpeg al convertir la descarga: %v (%s)", source.ErrUnavailable, err, detail)
+		}
+		return "", fmt.Errorf("%w: falló la ejecución de ffmpeg al convertir la descarga: %v", source.ErrUnavailable, err)
 	}
 	info, err := os.Stat(finalPath)
 	if err != nil || info.IsDir() || info.Size() == 0 {
@@ -102,11 +115,18 @@ func (s *Source) Download(ctx context.Context, ref source.TrackRef, destDir stri
 }
 
 func downloadExtractorError(action, extractor string, err error, output []byte) error {
+	if binaries.IsNotFound(err) {
+		return fmt.Errorf("%w: %s: extractor %q no encontrado o ruta inválida; instálalo o configura su ruta en Ajustes", source.ErrUnavailable, action, extractor)
+	}
 	detail := summarizeDownloadOutput(output)
 	if detail != "" {
-		return fmt.Errorf("%w: fallo del extractor %q durante %s: %v (%s)", source.ErrUnavailable, extractor, action, err, detail)
+		return fmt.Errorf("%w: falló la ejecución del extractor %q durante %s: %v (%s)", source.ErrUnavailable, extractor, action, err, detail)
 	}
-	return fmt.Errorf("%w: fallo del extractor %q durante %s: %v", source.ErrUnavailable, extractor, action, err)
+	return fmt.Errorf("%w: falló la ejecución del extractor %q durante %s: %v", source.ErrUnavailable, extractor, action, err)
+}
+
+func ffmpegMissingError() error {
+	return fmt.Errorf("%w: ffmpeg no encontrado o ruta inválida; instálalo en PATH, colócalo en %%LocalAppData%%\\Takt\\bin o configura su ruta en Ajustes", source.ErrUnavailable)
 }
 
 func summarizeDownloadOutput(out []byte) string {

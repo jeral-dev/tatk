@@ -83,8 +83,11 @@ type StreamInfo struct {
 	Headers     map[string]string
 	// FallbackURL y Extractor permiten al reproductor recuperar el audio
 	// mediante una tubería extractor -> ffmpeg si la URL directa responde 403.
+	// FFmpegPath conserva la ruta configurada por el usuario para resolver
+	// ffmpeg también al reproducir streams que requieren conversión.
 	FallbackURL string
 	Extractor   string
+	FFmpegPath  string
 }
 
 // Source es el contrato mínimo de cualquier proveedor de música.

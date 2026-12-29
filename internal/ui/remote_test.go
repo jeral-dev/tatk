@@ -208,7 +208,7 @@ func TestSettingsYTMusicFactoryRebuildAndClearCacheError(t *testing.T) {
 	resetThemeAfterTest(t)
 	created := []string{}
 	base := &fakeRemote{extractor: "viejo"}
-	factory := RemoteFactory(func(extractor string) RemoteService {
+	factory := RemoteFactory(func(extractor, ffmpegPath string) RemoteService {
 		created = append(created, extractor)
 		return &fakeRemote{extractor: extractor}
 	})

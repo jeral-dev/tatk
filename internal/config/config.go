@@ -35,7 +35,9 @@ type Config struct {
 	LibraryDir         string  `json:"library_dir,omitempty"`
 	YTMusicEnabled     bool    `json:"yt_music_enabled,omitempty"`
 	YTMusicExtractor   string  `json:"yt_music_extractor,omitempty"`
+	FFmpegPath         string  `json:"ffmpeg_path,omitempty"`
 	YTMusicCacheTTLSec int     `json:"yt_music_cache_ttl_sec,omitempty"`
+	DiscordRPCEnabled  bool    `json:"discord_rpc_enabled"`
 }
 
 func Default() Config {
@@ -213,14 +215,34 @@ func normalize(cfg Config) Config {
 	if cfg.LibraryDir != "" {
 		cfg.LibraryDir = filepath.Clean(strings.Trim(cfg.LibraryDir, `"`))
 	}
-	cfg.YTMusicExtractor = strings.TrimSpace(cfg.YTMusicExtractor)
+	cfg.YTMusicExtractor = normalizeBinarySetting(cfg.YTMusicExtractor)
 	if cfg.YTMusicExtractor == "" {
 		cfg.YTMusicExtractor = DefaultYTMusicExtractor
 	}
+	cfg.FFmpegPath = normalizeBinarySetting(cfg.FFmpegPath)
 	if cfg.YTMusicCacheTTLSec <= 0 {
 		cfg.YTMusicCacheTTLSec = DefaultYTMusicCacheTTLSec
 	}
 	return cfg
+}
+
+// NormalizeBinarySetting limpia espacios/comillas y expande variables de
+// entorno ($VAR, ${VAR} y %VAR%) en rutas o comandos de binarios.
+func NormalizeBinarySetting(raw string) string {
+	v := strings.TrimSpace(raw)
+	v = strings.TrimSpace(strings.Trim(v, `"`))
+	if v == "" {
+		return ""
+	}
+	v = strings.TrimSpace(expandLibraryEnv(v))
+	if v == "" {
+		return ""
+	}
+	return filepath.Clean(v)
+}
+
+func normalizeBinarySetting(raw string) string {
+	return NormalizeBinarySetting(raw)
 }
 
 func clampVolume(v float64) float64 {

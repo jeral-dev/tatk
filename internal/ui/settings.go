@@ -12,8 +12,13 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/jeral-dev/takt/internal/audio"
+	"github.com/jeral-dev/takt/internal/binaries"
 	"github.com/jeral-dev/takt/internal/config"
 )
+
+// resolveSettingsBinary se inyecta en tests de UI para simular binarios
+// detectados o ausentes sin depender del PATH de la máquina.
+var resolveSettingsBinary = binaries.ResolveBinary
 
 type settingsItem int
 
@@ -23,6 +28,7 @@ const (
 	settingsLibrary
 	settingsYTMusic
 	settingsExtractor
+	settingsFFmpeg
 	settingsClearCache
 	settingsReload
 	settingsSave
@@ -33,6 +39,7 @@ const (
 const settingsHint = "Ajustes: ↑/↓ mover · ←/→ cambiar · Enter activar/editar · r recargar · Esc cerrar · clic"
 const settingsEditHint = "Escribe la ruta de la carpeta · Enter confirmar · Esc cancelar · Ctrl+U limpiar"
 const settingsExtractorEditHint = "Escribe el comando extractor (ej. yt-dlp) · Enter confirmar · Esc cancelar · Ctrl+U limpiar"
+const settingsFFmpegEditHint = "Escribe la ruta o comando de ffmpeg (vacío = automático) · Enter confirmar · Esc cancelar · Ctrl+U limpiar"
 
 var settingsGuideSegments = []string{
 	"Espacio:play/pausa",
@@ -171,7 +178,24 @@ func (m *Model) openSettings() {
 	m.settingsExtractor = m.effectiveExtractor()
 	m.settingsExtractorInput = ""
 	m.settingsEditingExtractor = false
+	m.settingsFFmpeg = strings.TrimSpace(m.cfg.FFmpegPath)
+	m.settingsFFmpegInput = ""
+	m.settingsEditingFFmpeg = false
+	m.refreshSettingsBinaryStatus()
 	applyTheme(m.themeForID(m.settingsTheme))
+}
+
+func (m *Model) refreshSettingsBinaryStatus() {
+	if path, err := resolveSettingsBinary("yt-dlp", m.settingsExtractor); err == nil && strings.TrimSpace(path) != "" {
+		m.settingsExtractorResolved = path
+	} else {
+		m.settingsExtractorResolved = "No encontrado"
+	}
+	if path, err := resolveSettingsBinary("ffmpeg", m.settingsFFmpeg); err == nil && strings.TrimSpace(path) != "" {
+		m.settingsFFmpegResolved = path
+	} else {
+		m.settingsFFmpegResolved = "No encontrado"
+	}
 }
 
 func (m *Model) closeSettings() {
@@ -187,6 +211,9 @@ func (m *Model) closeSettings() {
 	m.settingsExtractor = m.effectiveExtractor()
 	m.settingsExtractorInput = ""
 	m.settingsEditingExtractor = false
+	m.settingsFFmpeg = strings.TrimSpace(m.cfg.FFmpegPath)
+	m.settingsFFmpegInput = ""
+	m.settingsEditingFFmpeg = false
 	applyTheme(m.themeForID(m.settingsTheme))
 	m.settingsOpen = false
 	m.settingsCursor = 0
@@ -342,6 +369,7 @@ func (m *Model) confirmSettingsExtractorEdit() {
 	m.settingsExtractor = raw
 	m.settingsEditingExtractor = false
 	m.settingsExtractorInput = ""
+	m.refreshSettingsBinaryStatus()
 	m.setInfo("Extractor: " + raw + " · pulsa Guardar y aplicar")
 }
 
@@ -374,6 +402,61 @@ func (m *Model) handleSettingsExtractorInputKey(msg tea.KeyPressMsg, key string)
 	return nil
 }
 
+func (m *Model) beginSettingsFFmpegEdit() {
+	m.settingsCursor = int(settingsFFmpeg)
+	m.settingsFFmpegInput = strings.TrimSpace(m.settingsFFmpeg)
+	m.settingsEditingFFmpeg = true
+	m.setInfo("Editando ubicación de ffmpeg · Enter confirmar · Esc cancelar")
+}
+
+func (m *Model) cancelSettingsFFmpegEdit() {
+	m.settingsEditingFFmpeg = false
+	m.settingsFFmpegInput = ""
+	m.setInfo("Edición de ffmpeg cancelada")
+}
+
+func (m *Model) confirmSettingsFFmpegEdit() {
+	raw := config.NormalizeBinarySetting(m.settingsFFmpegInput)
+	m.settingsFFmpeg = raw
+	m.settingsEditingFFmpeg = false
+	m.settingsFFmpegInput = ""
+	m.refreshSettingsBinaryStatus()
+	if raw == "" {
+		m.setInfo("ffmpeg: automático · pulsa Guardar y aplicar")
+		return
+	}
+	m.setInfo("ffmpeg: " + raw + " · pulsa Guardar y aplicar")
+}
+
+func (m *Model) handleSettingsFFmpegInputKey(msg tea.KeyPressMsg, key string) tea.Cmd {
+	switch key {
+	case "esc":
+		m.cancelSettingsFFmpegEdit()
+		return nil
+	case "enter":
+		m.confirmSettingsFFmpegEdit()
+		return nil
+	case "backspace":
+		m.settingsFFmpegInput = removeLastRune(m.settingsFFmpegInput)
+		return nil
+	case "ctrl+u":
+		m.settingsFFmpegInput = ""
+		return nil
+	}
+	text := msg.Key().Text
+	if text == "" && key == "space" {
+		text = " "
+	}
+	if text != "" && msg.Key().Mod&(tea.ModCtrl|tea.ModAlt|tea.ModMeta) == 0 {
+		text = strings.ReplaceAll(text, "\n", " ")
+		text = strings.ReplaceAll(text, "\r", "")
+		if text != "" {
+			m.settingsFFmpegInput += text
+		}
+	}
+	return nil
+}
+
 func (m *Model) toggleSettingsYTMusic() {
 	m.settingsYTMusic = !m.settingsYTMusic
 	state := "desactivado"
@@ -385,7 +468,8 @@ func (m *Model) toggleSettingsYTMusic() {
 
 func (m *Model) clearRemoteCache() {
 	if m.remote == nil && m.remoteFactory != nil {
-		m.remote = m.remoteFactory(m.effectiveExtractor())
+		m.remote = m.remoteFactory(m.effectiveExtractor(), m.cfg.FFmpegPath)
+		m.remoteFFmpegPath = m.cfg.FFmpegPath
 	}
 	if m.remote == nil {
 		m.setError(errors.New("YouTube Music: fuente remota no disponible"))
@@ -402,6 +486,7 @@ func (m *Model) clearRemoteCache() {
 
 func (m *Model) reloadSettingsCatalog() {
 	m.settingsCursor = clampInt(m.settingsCursor, 0, int(settingsCount)-1)
+	m.refreshSettingsBinaryStatus()
 	m.loadThemeCatalog(true)
 }
 
@@ -429,6 +514,8 @@ func (m *Model) activateSettingsItem() tea.Cmd {
 		m.toggleSettingsYTMusic()
 	case settingsExtractor:
 		m.beginSettingsExtractorEdit()
+	case settingsFFmpeg:
+		m.beginSettingsFFmpegEdit()
 	case settingsClearCache:
 		m.clearRemoteCache()
 	case settingsReload:
@@ -447,6 +534,9 @@ func (m *Model) handleSettingsKey(msg tea.KeyPressMsg, key string) tea.Cmd {
 	}
 	if m.settingsEditingExtractor {
 		return m.handleSettingsExtractorInputKey(msg, key)
+	}
+	if m.settingsEditingFFmpeg {
+		return m.handleSettingsFFmpegInputKey(msg, key)
 	}
 	switch key {
 	case "esc":
@@ -476,7 +566,7 @@ func (m *Model) handleSettingsKey(msg tea.KeyPressMsg, key string) tea.Cmd {
 }
 
 func (m *Model) handleSettingsRowClick(index int) tea.Cmd {
-	if m.settingsEditingLibrary || m.settingsEditingExtractor {
+	if m.settingsEditingLibrary || m.settingsEditingExtractor || m.settingsEditingFFmpeg {
 		return nil
 	}
 	if index < 0 || index >= int(settingsCount) {
@@ -494,6 +584,8 @@ func (m *Model) handleSettingsRowClick(index int) tea.Cmd {
 		m.toggleSettingsYTMusic()
 	case settingsExtractor:
 		m.beginSettingsExtractorEdit()
+	case settingsFFmpeg:
+		m.beginSettingsFFmpegEdit()
 	case settingsClearCache:
 		m.clearRemoteCache()
 	case settingsReload:
@@ -527,11 +619,12 @@ func (m *Model) saveSettings() tea.Cmd {
 	cfg.LastTrack = m.SelectedTrackID()
 	cfg.Shuffle = m.Shuffle()
 	cfg.YTMusicEnabled = m.settingsYTMusic
-	extractor := strings.TrimSpace(m.settingsExtractor)
+	extractor := config.NormalizeBinarySetting(m.settingsExtractor)
 	if extractor == "" {
 		extractor = config.DefaultYTMusicExtractor
 	}
 	cfg.YTMusicExtractor = extractor
+	cfg.FFmpegPath = config.NormalizeBinarySetting(m.settingsFFmpeg)
 	if cfg.YTMusicCacheTTLSec <= 0 {
 		cfg.YTMusicCacheTTLSec = config.DefaultYTMusicCacheTTLSec
 	}
@@ -566,6 +659,7 @@ func (m *Model) saveSettings() tea.Cmd {
 	libraryChanged := !sameLibraryPath(resolvedLib, m.libraryDir)
 	previousEnabled := m.cfg.YTMusicEnabled
 	previousExtractor := m.effectiveExtractor()
+	previousFFmpeg := strings.TrimSpace(m.cfg.FFmpegPath)
 	m.cfg = cfg
 	m.settingsTheme = cfg.Theme
 	m.settingsLibrary = cfg.LibraryDir
@@ -575,16 +669,27 @@ func (m *Model) saveSettings() tea.Cmd {
 	m.settingsExtractor = cfg.YTMusicExtractor
 	m.settingsExtractorInput = ""
 	m.settingsEditingExtractor = false
-	if m.remoteFactory != nil && (m.remote == nil || m.remote.Extractor() != cfg.YTMusicExtractor) {
+	m.settingsFFmpeg = cfg.FFmpegPath
+	m.settingsFFmpegInput = ""
+	m.settingsEditingFFmpeg = false
+	m.refreshSettingsBinaryStatus()
+	remoteChanged := m.remote == nil ||
+		m.remote.Extractor() != cfg.YTMusicExtractor ||
+		strings.TrimSpace(m.remoteFFmpegPath) != strings.TrimSpace(cfg.FFmpegPath)
+	if m.remoteFactory != nil && remoteChanged {
 		if cfg.YTMusicEnabled {
-			m.remote = m.remoteFactory(cfg.YTMusicExtractor)
+			m.remote = m.remoteFactory(cfg.YTMusicExtractor, cfg.FFmpegPath)
+			m.remoteFFmpegPath = cfg.FFmpegPath
 		} else {
 			// Se conserva la instancia actual; al activar se recreará si cambió
-			// el extractor.
+			// el extractor o la ruta de ffmpeg.
 			if m.remote == nil {
-				m.remote = m.remoteFactory(cfg.YTMusicExtractor)
+				m.remote = m.remoteFactory(cfg.YTMusicExtractor, cfg.FFmpegPath)
+				m.remoteFFmpegPath = cfg.FFmpegPath
 			}
 		}
+	} else if remoteChanged {
+		m.remoteFFmpegPath = cfg.FFmpegPath
 	}
 	if !cfg.YTMusicEnabled {
 		m.remoteOpen = false
@@ -606,6 +711,8 @@ func (m *Model) saveSettings() tea.Cmd {
 		}
 	} else if cfg.YTMusicExtractor != previousExtractor {
 		msg += " · extractor actualizado"
+	} else if strings.TrimSpace(cfg.FFmpegPath) != previousFFmpeg {
+		msg += " · ffmpeg actualizado"
 	}
 	m.setInfo(msg)
 	if cfg.YTMusicEnabled && m.remote == nil {
@@ -754,14 +861,23 @@ func (m *Model) settingsYTMusicLabel() string {
 	return "Desactivado"
 }
 
+func (m *Model) settingsBinaryStatusLabel(resolved string) string {
+	resolved = strings.TrimSpace(resolved)
+	if resolved == "" {
+		return "No encontrado"
+	}
+	return resolved
+}
+
 func (m *Model) settingsExtractorLabel() string {
 	if m.settingsEditingExtractor {
 		return m.settingsExtractorInput + "▏"
 	}
-	if v := strings.TrimSpace(m.settingsExtractor); v != "" {
-		return v
+	v := strings.TrimSpace(m.settingsExtractor)
+	if v == "" {
+		v = config.DefaultYTMusicExtractor
 	}
-	return config.DefaultYTMusicExtractor
+	return v + " · " + m.settingsBinaryStatusLabel(m.settingsExtractorResolved)
 }
 
 func (m *Model) settingsExtractorRow(marker string, width int) string {
@@ -772,12 +888,34 @@ func (m *Model) settingsExtractorRow(marker string, width int) string {
 	return rowWithTailField(marker, "Extractor", m.settingsExtractorLabel(), suffix, width)
 }
 
+func (m *Model) settingsFFmpegLabel() string {
+	if m.settingsEditingFFmpeg {
+		return m.settingsFFmpegInput + "▏"
+	}
+	v := strings.TrimSpace(m.settingsFFmpeg)
+	if v == "" {
+		v = "(automático)"
+	}
+	return v + " · " + m.settingsBinaryStatusLabel(m.settingsFFmpegResolved)
+}
+
+func (m *Model) settingsFFmpegRow(marker string, width int) string {
+	suffix := " [Enter editar]"
+	if m.settingsEditingFFmpeg {
+		suffix = " [Enter confirmar · Esc cancelar]"
+	}
+	return rowWithTailField(marker, "Ubicación de ffmpeg", m.settingsFFmpegLabel(), suffix, width)
+}
+
 func (m *Model) settingsHintText() string {
 	if m.settingsEditingLibrary {
 		return settingsEditHint
 	}
 	if m.settingsEditingExtractor {
 		return settingsExtractorEditHint
+	}
+	if m.settingsEditingFFmpeg {
+		return settingsFFmpegEditHint
 	}
 	return settingsHint
 }
@@ -790,6 +928,9 @@ func (m *Model) settingsGuideLines(width int) []string {
 	}
 	if m.settingsEditingExtractor {
 		return []string{settingsExtractorEditHint}
+	}
+	if m.settingsEditingFFmpeg {
+		return []string{settingsFFmpegEditHint}
 	}
 	lines := wrapHintSegments(settingsGuideSegments, width)
 	return append(lines, settingsHint)
@@ -834,6 +975,8 @@ func (m *Model) settingsRowPlain(index, width int) string {
 		return rowWithSuffix(marker, "YouTube Music", "◀ "+m.settingsYTMusicLabel()+" ▶", width)
 	case settingsExtractor:
 		return m.settingsExtractorRow(marker, width)
+	case settingsFFmpeg:
+		return m.settingsFFmpegRow(marker, width)
 	case settingsClearCache:
 		return rowWithSuffix(marker, "Limpiar caché remota", "Enter", width)
 	case settingsReload:

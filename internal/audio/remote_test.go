@@ -363,6 +363,9 @@ func TestDecodeHTTPStream403FallsBackToExtractorPipeFFmpeg(t *testing.T) {
 	if argAfter(extArgs, "-f") != extractorPipeFormat || argAfter(extArgs, "-o") != "-" {
 		t.Fatalf("argumentos yt-dlp inesperados: %v", extArgs)
 	}
+	if got := argAfter(extArgs, "--ffmpeg-location"); got != exe {
+		t.Fatalf("--ffmpeg-location = %q, quiero %q (args=%v)", got, exe, extArgs)
+	}
 	if extArgs[len(extArgs)-1] != target {
 		t.Fatalf("yt-dlp debe recibir la pista %q: %v", target, extArgs)
 	}

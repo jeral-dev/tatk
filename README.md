@@ -8,18 +8,36 @@ soporte completo de ratón, portada enmarcada, controles grandes centrados y sop
 YouTube Music (búsqueda, reproducción vía extractor y miniaturas), manteniendo el modo local
 offline como camino principal.
 
+## Novedades v1.0.1
+
+- **Discord Rich Presence** opcional (`discord_rpc_enabled`, activado/desactivado desde Ajustes):
+  muestra la pista en reproducción con título, artista, timestamps y portada HTTPS, usando el
+  asset `logo` de Takt sin texto extra; se limpia al pausar o cerrar y nunca bloquea la
+  reproducción si Discord no está abierto.
+  El ID de app puede sobreescribirse con `TAKT_DISCORD_CLIENT_ID`.
+- **Resolución centralizada de binarios**: `yt-dlp` y `ffmpeg` se buscan en la ruta configurada,
+  `%LocalAppData%\Takt\bin`, `<carpeta de takt.exe>\bin` y `PATH`. Ajustes muestra la ruta
+  detectada o `No encontrado` para cada binario.
+- **Ubicación de ffmpeg** editable en Ajustes (`ffmpeg_path` en `config.json`, admite comillas y
+  variables `%VAR%`/`$VAR`; vacío = detección automática).
+- Las llamadas a `yt-dlp` usan `--ffmpeg-location` con la ruta resuelta de `ffmpeg` para no
+  depender del `PATH` heredado; los errores distinguen binario ausente/ruta inválida de fallo de
+  ejecución del proceso.
+
 ## Requisitos
 
 - Windows (x86 o x64); se recomienda Windows Terminal por ANSI/TrueColor y eventos de ratón.
 - Go 1.27.5 o superior para compilar (`CGO_ENABLED=0`, compatible con `386` y `amd64`).
-- Opcional para YouTube Music: `yt-dlp` en `PATH` (o ruta configurada en Ajustes) y `ffmpeg`
-  para reproducir streams WebM/Opus, M4A/AAC y HLS (`m3u8`).
+- Opcional para YouTube Music: `yt-dlp` (o ruta/comando configurado en Ajustes) y `ffmpeg`
+  para reproducir streams WebM/Opus, M4A/AAC y HLS (`m3u8`). Si no están en `PATH`, Takt también
+  los busca en `%LocalAppData%\Takt\bin`, `<carpeta de takt.exe>\bin` o la ruta configurada en
+  Ajustes.
 
 ## Menú inicial
 
 Al abrir Takt aparece una pantalla de bienvenida a pantalla completa con fondo oscuro:
 logo **TAKT** en bloque y color morado lavanda (`#9d7cff`), subtítulo, frase de bienvenida, botón
-**Iniciar** centrado y créditos al pie (`Creado por Jeral Liriano` · `Takt v1.0.0 · Go ·
+**Iniciar** centrado y créditos al pie (`Creado por Jeral Liriano` · `Takt v1.0.1 · Go ·
 Bubble Tea · MP3 / OGG / FLAC`). Pulsa `Enter`, `Espacio` o haz clic en **Iniciar** para entrar
 al reproductor; `Ctrl+C` sale.
 
@@ -80,8 +98,8 @@ Música\
   álbum; no aparece en terminales demasiado pequeños (menos de 76 columnas o poca altura) ni
   cuando están abiertos la cola, Ajustes o la búsqueda remota.
 - Configuración: `%APPDATA%\takt\config.json` con escritura atómica (volumen, última pista/álbum,
-  shuffle, repetición de una canción `repeat_one`, tema activo, `library_dir` opcional y ajustes
-  `yt_music_*`).
+  shuffle, repetición de una canción `repeat_one`, tema activo, `library_dir`, `ffmpeg_path`,
+  `discord_rpc_enabled` y ajustes `yt_music_*`).
 
 ## Temas y `addons/`
 
@@ -180,7 +198,8 @@ Takt resuelve y crea automáticamente la carpeta `addons/` junto a `config.json`
   selecciona y doble clic la reproduce. En la vista **Favoritos**, clic en una fila la selecciona,
   doble clic reproduce la lista desde ella y clic en `▶ Play Favoritos` reproduce toda la lista.
 - En **Ajustes**: clic en filas o en las mitades `[-/+]` del volumen ajusta el valor; las filas
-  de YouTube Music, Extractor y Limpiar caché remota responden a clic/Enter.
+  de YouTube Music, Extractor, Ubicación de ffmpeg, Discord Rich Presence y Limpiar caché remota
+  responden a clic/Enter.
 - En el menú inicial: **clic** en `Iniciar` (o `Enter`/`Espacio`) entra al reproductor.
 
 ## Compilación
@@ -221,6 +240,18 @@ go vet ./...
 $env:GOARCH = "386"; go test ./... -count=1
 $env:GOARCH = "386"; go vet ./...
 ```
+
+## Instalador
+
+El instalador para Windows se compila con Inno Setup 6 (`ISCC.exe`):
+
+```powershell
+.\installer\build.ps1
+```
+
+El script detecta la arquitectura (`auto`, `x64` o `x32`), descarga el binario del Release
+`v1.0.1`, verifica su SHA-256 contra `dist/checksums.txt` (con fallback local si el Release aún
+no está publicado) y genera `dist/Takt-Setup-1.0.1.exe`.
 
 ## Atajos de teclado
 
@@ -297,10 +328,11 @@ $env:GOARCH = "386"; go vet ./...
 - `←` / `h` y `→` / `l`: cambiar tema (vista previa inmediata) o volumen.
 - `-` / `+`: ajustar volumen.
 - `r`: recargar `addons/` en caliente.
-- `Enter`: aplicar opción (alternar YouTube Music, editar ruta de biblioteca o extractor, limpiar
-  caché remota, recargar, guardar/aplicar o cerrar).
-- `Esc`: cerrar y revertir vista previa de tema (en edición de biblioteca o extractor, cancelar
-  edición).
+- `Enter`: aplicar opción (alternar YouTube Music o Discord Rich Presence, editar ruta de
+  biblioteca, extractor o ubicación de ffmpeg, limpiar caché remota, recargar, guardar/aplicar o
+  cerrar).
+- `Esc`: cerrar y revertir vista previa de tema (en edición de biblioteca, extractor o ffmpeg,
+  cancelar edición).
 - La guía completa de controles (teclado y ratón) se muestra al pie de Ajustes; el transporte
   ya no ocupa una fila con ella.
 - `Ctrl+C`: salir.

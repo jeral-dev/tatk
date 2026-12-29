@@ -26,6 +26,7 @@ const (
 	hitReloadHeader
 	hitFavoritesPlay
 	hitRepeatButton
+	hitSettingsDiscord
 )
 
 func init() {
@@ -503,6 +504,12 @@ func (m *Model) handleExtraMouseClick(z hitZone) (tea.Cmd, bool) {
 		return nil, true
 	case hitRepeatButton:
 		return m.toggleRepeatOneCmd(), true
+	case hitSettingsDiscord:
+		if m.settingsOpen {
+			m.settingsCursor = settingsDiscordIndex
+			m.toggleSettingsDiscord()
+		}
+		return nil, true
 	case hitRemoteRow:
 		if m.remoteOpen && m.remoteFavView {
 			m.moveFavoriteTo(z.index)
